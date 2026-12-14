@@ -89,6 +89,7 @@ unsafe extern "C" {
 /// `larp_d3d12ma_create`'s flags (`d3d12ma/shim.cpp`).
 const INFO_CACHE: u32 = 1;
 const NARROW_SEARCH: u32 = 2;
+const KEEP_EMPTY_SHIFT: u32 = 8;
 
 /// Whether the device's answers for a description are kept, and a
 /// texture's bytes taken from its placing.
@@ -103,8 +104,23 @@ fn narrow_search() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_TEXHEAP_FAST_SEARCH", "placed textures' heap search narrowed")
 }
 
-fn allocator_flags() -> u32 {
-    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
+/// Seconds to keep an emptied texture pool heap mapped before releasing its last
+/// allocation (`LARP_TEX_HEAP_KEEP_SECS`, `0..=255`). Defaults to 30 s under Wine
+/// (vkd3d-proton unmaps freed heaps immediately, turning stale title texture
+/// descriptors into NVIDIA `Xid 13` MMU faults) and 0 on native Windows.
+fn keep_empty_secs() -> u32 {
+    if let Ok(raw) = std::env::var("LARP_TEX_HEAP_KEEP_SECS")
+        && let Ok(secs) = raw.trim().parse::<u32>()
+    {
+        return secs.min(255);
+    }
+    if crate::host::on_wine() { 30 } else { 0 }
+}
+
+fn allocator_flags(keep_secs: u32) -> u32 {
+    u32::from(info_cache()) * INFO_CACHE
+        | u32::from(narrow_search()) * NARROW_SEARCH
+        | ((keep_secs & 0xff) << KEEP_EMPTY_SHIFT)
 }
 
 // Larger blocks amortize driver heap creation, but each size pool can
@@ -159,6 +175,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     // through `cardmem::look() -> texheap::bytes()`.
     let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
     let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures());
+    let keep_secs = keep_empty_secs();
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -168,13 +185,14 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, allocator_flags(), &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, allocator_flags(keep_secs), &mut allocator).ok()?;
                     Ok(Allocator { raw: allocator, block })
                 })()
             };
             match made {
                 Ok(allocator) => {
                     tracing::info!(
+                        keep_empty_secs = keep_secs,
                         "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated pools \
                          (top block {} MiB)",
                         block >> 20

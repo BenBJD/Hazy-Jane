@@ -35,6 +35,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <deque>
 #include <mutex>
 #include <shared_mutex>
 #include <cstring>
@@ -79,6 +81,10 @@ extern std::atomic<bool> g_LarpTlsfNarrowSearch;
 // `larp_d3d12ma_create`'s flags.
 static const UINT32 LARP_D3D12MA_INFO_CACHE = 1;
 static const UINT32 LARP_D3D12MA_NARROW_SEARCH = 2;
+// Bits 8..15: seconds to keep an emptied pool heap mapped before releasing its last allocation
+// (Wine/vkd3d-proton workaround for stale title texture descriptors reading unmapped VA -> Xid 13).
+static const UINT32 LARP_D3D12MA_KEEP_EMPTY_SHIFT = 8;
+static const UINT32 LARP_D3D12MA_KEEP_EMPTY_MASK = 0xffu;
 
 // A description as a key: every field, no padding.
 struct InfoKey {
@@ -142,7 +148,34 @@ struct Heaps {
     // after GPU retirement. Rejected trial placements never become pieces.
     UINT64 revision[5] = {};
     std::atomic<UINT64> sparse_scan{0};
+    UINT32 keep_empty_secs = 0;
+    struct Quarantined {
+        D3D12MA::Allocation* allocation;
+        ID3D12Heap* heap;
+        std::chrono::steady_clock::time_point until;
+    };
+    std::deque<Quarantined> quarantined;
 };
+
+// Release any quarantined empty-heap anchors whose grace window has elapsed.
+// Never throws and never holds `heaps->lock` across `Allocation::Release()`.
+static void drain_quarantine(Heaps* heaps) noexcept {
+    if (heaps->keep_empty_secs == 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    D3D12MA::Allocation* batch[16];
+    for (;;) {
+        size_t n = 0;
+        {
+            std::lock_guard<std::mutex> g(heaps->lock);
+            while (n < 16 && !heaps->quarantined.empty() && heaps->quarantined.front().until <= now) {
+                batch[n++] = heaps->quarantined.front().allocation;
+                heaps->quarantined.pop_front();
+            }
+        }
+        for (size_t i = 0; i < n; ++i) batch[i]->Release();
+        if (n < 16) break;
+    }
+}
 
 static const UINT64 MEDIUM_MOST = 1ULL << 20;   // 1 MiB
 static const UINT64 LARGE_MOST  = 4ULL << 20;   // 4 MiB
@@ -183,12 +216,27 @@ struct Piece final : IUnknown {
 
     Piece(Heaps* h, D3D12MA::Allocation* a, int p) : heaps(h), allocation(a), heap(a->GetHeap()), size(a->GetSize()), pool(p) {
         if (pool >= 0) {
-            std::lock_guard<std::mutex> g(heaps->lock);
-            growth();
-            Heaps::Held& held = heaps->taken[heap];
-            held.taken += size;
-            held.pool = pool;
-            ++heaps->revision[pool];
+            D3D12MA::Allocation* unpin = nullptr;
+            {
+                std::lock_guard<std::mutex> g(heaps->lock);
+                growth();
+                Heaps::Held& held = heaps->taken[heap];
+                held.taken += size;
+                held.pool = pool;
+                ++heaps->revision[pool];
+                // A live piece now keeps this heap mapped; release any quarantined anchor
+                // so its slice returns to the pool immediately.
+                if (heaps->keep_empty_secs > 0 && !heaps->quarantined.empty()) {
+                    for (auto it = heaps->quarantined.begin(); it != heaps->quarantined.end(); ++it) {
+                        if (it->heap == heap) {
+                            unpin = it->allocation;
+                            heaps->quarantined.erase(it);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (unpin) unpin->Release();
         }
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
@@ -204,16 +252,31 @@ struct Piece final : IUnknown {
     ULONG STDMETHODCALLTYPE Release() override {
         const ULONG left = --refs;
         if (left == 0) {
+            D3D12MA::Allocation* to_release = allocation;
+            Heaps* const h = heaps;
             if (pool >= 0) {
-                std::lock_guard<std::mutex> g(heaps->lock);
-                auto it = heaps->taken.find(heap);
-                if (it != heaps->taken.end()) {
+                std::lock_guard<std::mutex> g(h->lock);
+                auto it = h->taken.find(heap);
+                if (it != h->taken.end()) {
                     it->second.taken -= (std::min)(it->second.taken, size);
-                    if (it->second.taken == 0) heaps->taken.erase(it);
-                    ++heaps->revision[pool];
+                    if (it->second.taken == 0) {
+                        h->taken.erase(it);
+                        if (h->keep_empty_secs > 0) {
+                            try {
+                                const auto until =
+                                    std::chrono::steady_clock::now() + std::chrono::seconds(h->keep_empty_secs);
+                                h->quarantined.push_back({ allocation, heap, until });
+                                to_release = nullptr;
+                            } catch (...) {
+                                // Out of memory for the deque node: fall through and release now.
+                            }
+                        }
+                    }
+                    ++h->revision[pool];
                 }
             }
-            allocation->Release();
+            if (to_release) to_release->Release();
+            drain_quarantine(h);
             delete this;
         }
         return left;
@@ -253,6 +316,7 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     for (D3D12MA::Pool*& pool : made->pools) pool = nullptr;
     made->block = block;
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
+    made->keep_empty_secs = (flags >> LARP_D3D12MA_KEEP_EMPTY_SHIFT) & LARP_D3D12MA_KEEP_EMPTY_MASK;
     D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
     for (int i = 0; i < 5; ++i) made->sizes[i] = block_for_pool(block, i);
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
@@ -370,6 +434,7 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
                      ID3D12Resource** texture, UINT32* how) {
     *texture = nullptr;
     *how = 0;
+    drain_quarantine(heaps);
     const bool target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
     D3D12MA::Allocation* allocation = nullptr;
     HRESULT hr;
@@ -665,6 +730,7 @@ static HRESULT allocate_piece(Heaps* heaps, UINT64 size, UINT64 alignment, int t
     *heap = nullptr;
     *offset = 0;
     *how = 0;
+    drain_quarantine(heaps);
     D3D12_RESOURCE_ALLOCATION_INFO info = {};
     info.SizeInBytes = size;
     info.Alignment = alignment;
