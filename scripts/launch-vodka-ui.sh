@@ -18,7 +18,6 @@ export VKD3D_CONFIG="${VKD3D_CONFIG:-no_descriptor_heap,pipeline_library_app_cac
 export VKD3D_DISABLE_EXTENSIONS="${VKD3D_DISABLE_EXTENSIONS:-VK_NV_raw_access_chains}"
 export SDL_JOYSTICK_DISABLE_UDEV="${SDL_JOYSTICK_DISABLE_UDEV:-1}"
 export LARP_DLSS_PATH="${LARP_DLSS_PATH:-$HOME/Games/victory-prefix/drive_c/users/steamuser/AppData/Local/larp/nvidia-sdk/Streamline/bin/x64}"
-export LARP_MODS_DIR="${LARP_MODS_DIR:-$HOME/Games/victory-prefix/drive_c/users/steamuser/AppData/Local/larp/mods}"
 
 if [[ -x "$NATIVE_BIN" && -f "$VODKA_EXE" ]]; then
     mkdir -p "$STAGE/linux" "$STAGE/shader-replace"
