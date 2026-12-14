@@ -3692,6 +3692,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         // live while the list holds them.
         l.flush_pending_barriers();
         l.note_rt_write();
+        structure_copy_wait(l, crate::barriers::Wait::StructureCopyBefore);
         unsafe {
             l4.ResourceBarrier(&pre_barriers[..pre_len]);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
@@ -3721,6 +3722,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 l4.ResourceBarrier(&[pool_uav_barrier(&resource)]);
             }
         }
+        structure_copy_wait(l, crate::barriers::Wait::StructureCopyAfter);
         recording.attach(l);
         if let Some(n) = compact {
             C[C_COMPACTED].fetch_add(1, Ordering::Relaxed);
@@ -5923,6 +5925,16 @@ fn build_barriers(
 fn collect_build_resource(resources: &mut Vec<ID3D12Resource>, resource: &ID3D12Resource) {
     if resources.iter().all(|r| r.as_raw() != resource.as_raw()) {
         resources.push(resource.clone());
+    }
+}
+
+/// Records the wait `wait` on one side of a structure copy, under Wine only
+/// (larpcity/larp#5996). vkd3d-proton turns UAV barriers into build/trace
+/// barriers, which on NVIDIA did not hold back the acceleration-structure copy
+/// stage during compaction.
+fn structure_copy_wait(l: &HostList, wait: crate::barriers::Wait) {
+    if crate::host::on_wine() {
+        crate::barriers::wait(l, wait);
     }
 }
 

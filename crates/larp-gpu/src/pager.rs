@@ -1482,6 +1482,18 @@ impl Drop for WaiterGuard<'_> {
     }
 }
 
+/// Throttles tight title streaming spin-loops that hammer [`alloc_map`] after
+/// the pool budget or arena room is exhausted. Must be called AFTER dropping
+/// [`Locked`] and [`state()`].
+fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait: impl FnOnce()) {
+    if backoff.is_zero() {
+        return;
+    }
+    let epoch = kind.epoch();
+    if note_refusal(kind, epoch) {
+        kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
+    }
+}
 /// Counts one refusal of `kind` against this thread's streak at `epoch`,
 /// true once the streak is past [`REFUSAL_SPIN_THRESHOLD`].
 fn note_refusal(kind: RefusalKind, epoch: u64) -> bool {
@@ -1519,10 +1531,25 @@ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
     backoff_refusal_with_hook(kind, backoff, || {});
 }
 
-/// RussianSanta12's larpcity/larp#6659: yield after a burst without
-/// parking the title thread for an entire timer tick. Both locks are gone.
+/// `LARP_REFUSAL_PARK=1` (or `on`, `true`, `yes`): the in-game refusal path
+/// parks past the burst as it did before, for hosts where the yield's core
+/// use shows. Read once.
+fn refusal_park() -> bool {
+    static PARK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PARK.get_or_init(|| {
+        std::env::var("LARP_REFUSAL_PARK").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
+        })
+    })
+}
+
+/// The in-game refusal path: past the burst, yield the core instead of parking
+/// (unless `LARP_REFUSAL_PARK=1`), avoiding 15.6 ms OS timer-tick sleeps on the
+/// title's frame thread when the stream pool is full (larpcity/larp#6659).
 fn backoff_refusal(kind: RefusalKind) {
-    if note_refusal(kind, kind.epoch()) {
+    if refusal_park() {
+        backoff_refusal_with(kind, REFUSAL_BACKOFF);
+    } else if note_refusal(kind, kind.epoch()) {
         std::thread::yield_now();
     }
 }
