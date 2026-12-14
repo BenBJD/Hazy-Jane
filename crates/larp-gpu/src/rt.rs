@@ -899,6 +899,30 @@ struct Structure {
     refitted: bool,
     /// An updated structure: where its newest update's compacted size is written.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// A bottom level built with `ALLOW_UPDATE`: its packed index buffers as its full build
+    /// decoded them, reused by in-place updates ([`Kept`], larpcity/larp#6364).
+    indices: Option<Arc<Kept>>,
+}
+
+/// A bottom level's packed index buffers decoded at its full build, kept for its updates:
+/// D3D12/Vulkan require an in-place update to keep the same index values, so updates read
+/// these directly instead of dispatching the index decoder again every frame.
+struct Kept {
+    resource: ID3D12Resource,
+    /// Each decoded geometry: (geometry, card address of its indices, triangles, corner swap).
+    at: Vec<(usize, u64, u32, bool)>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Kept {}
+// SAFETY: as above.
+unsafe impl Sync for Kept {}
+
+impl Kept {
+    fn takes(&self, decodes: &[(usize, (u64, u64), u32, bool, u32)]) -> bool {
+        self.at.len() == decodes.len()
+            && self.at.iter().zip(decodes).all(|(k, d)| k.0 == d.0 && k.2 == d.2 && k.3 == d.3)
+    }
 }
 
 impl Structure {
@@ -3242,6 +3266,8 @@ struct Job {
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, ib bytes).
     decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
+    /// Bottom level: its decoded indices kept for its updates ([`Kept`]).
+    kept: Option<Arc<Kept>>,
     /// Bottom level: quantised positions (vertex format 16) to decode (geometry, source of the
     /// header and vertices, vertices, stride).
     positions: Vec<(usize, (u64, u64), u32, u32)>,
@@ -3668,6 +3694,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compacted,
                 refitted: from.refitted,
                 updated,
+                indices: from.indices.clone(),
             });
         }
         l.hold(Box::new(access));
@@ -3768,6 +3795,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         count,
         geometries: Vec::new(),
         decodes: Vec::new(),
+        kept: None,
         positions: Vec::new(),
         transforms: Vec::new(),
         instances: None,
@@ -4970,86 +4998,146 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if jobs.is_empty() {
         return false;
     }
-    // Decoded indices ([`decoded_indices`]) and positions (12 bytes a vertex): one buffer for
-    // the call.
+    // An update in place of a bottom level whose full build kept its decoded indices takes them
+    // ([`Kept`], larpcity/larp#6364) and skips dispatching the index decoder.
+    let amd = larp_shader::emit::host_is_amd();
+    for i in 0..jobs.len() {
+        let j = &jobs[i];
+        if j.top || j.decodes.is_empty() || j.flags & PERFORM_UPDATE == 0 {
+            continue;
+        }
+        if jobs[..i].iter().any(|prev| prev.dest == j.dest) {
+            continue;
+        }
+        if let Some(s) = current(j.dest)
+            && resolved_build_flags(j.flags, Some(s.update_source()), false, j.geom_sig, amd) & PERFORM_UPDATE != 0
+            && let Some(kept) = s.indices.as_ref().filter(|k| k.takes(&j.decodes)).cloned()
+        {
+            for &(g, at, ..) in &kept.at {
+                jobs[i].geometries[g].Anonymous.Triangles.IndexBuffer = at;
+            }
+            l.keep(&kept.resource);
+            jobs[i].kept = Some(kept);
+        }
+    }
+    // A full build of a bottom level with ALLOW_UPDATE decodes its indices into a buffer of
+    // their own, kept with the structure for its updates; other decodes and quantised positions
+    // go into one temporary buffer for the call.
+    let index_len = |j: &Job| j.decodes.iter().map(|d| decoded_indices(d.2)).sum::<u64>();
+    let keeps = |j: &Job| j.kept.is_none() && !j.top && j.flags & ALLOW_UPDATE != 0 && !j.decodes.is_empty();
+    let keeping: u64 = jobs.iter().filter(|j| keeps(j)).map(index_len).sum();
+    let kept_out =
+        (keeping > 0).then(|| buffer(keeping, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing kept indices")).flatten();
+    let in_call = |j: &Job| j.kept.is_none() && !(kept_out.is_some() && keeps(j));
     let decoded: u64 = jobs
         .iter()
-        .flat_map(|j| {
-            let indices = j.decodes.iter().map(|d| decoded_indices(d.2));
-            indices.chain(j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)))
+        .map(|j| {
+            let indices = if in_call(j) { index_len(j) } else { 0 };
+            indices + j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)).sum::<u64>()
         })
         .sum();
+    let out = (decoded > 0).then(|| buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")).flatten();
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
-    if decoded > 0
-        && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
-    {
-        // The decoders can read title shader writes, just like the builds.
-        // SAFETY: an open list and a live buffer.
-        let base = unsafe {
-            // Prior title writes to vertex and index inputs are unknown.
-            l.list.ResourceBarrier(&[uav_barrier()]);
-            out.GetGPUVirtualAddress()
-        };
-        // Preserve the original allocation and offsets even on a hit. No
-        // lookup table or separate sizing pass for unrelated geometries.
-        let mut at = 0u64;
-        let mut indices = LastDecode::default();
-        if jobs.iter().any(|j| !j.decodes.is_empty()) {
-            ready.decode.bind(l);
-        }
-        for job in &mut jobs {
-            for &(g, (source, bias), triangles, swap, ib_bytes) in &job.decodes {
-                // SAFETY: geometry() produces only triangle descriptions.
-                let vertex_count = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
-                let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
-                let gpu = indices.output(source, constants, base + at, || {
-                    // SAFETY: an open list, live buffers (the copy is held by the list).
-                    unsafe {
-                        l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
-                        l.list.SetComputeRootShaderResourceView(1, source);
-                        l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                        l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
-                    }
-                    C[C_DECODED].fetch_add(1, Ordering::Relaxed);
-                });
-                job.geometries[g].Anonymous.Triangles.IndexBuffer = gpu;
-                at += decoded_indices(triangles);
-            }
-        }
-        if jobs.iter().any(|j| !j.positions.is_empty()) {
-            ready.positions.bind(l);
-        }
-        let mut positions = LastDecode::default();
-        for job in &mut jobs {
-            for &(g, (source, bias), vertices, stride) in &job.positions {
-                let constants = [vertices, stride, bias as u32, 0];
-                let gpu = positions.output(source, constants, base + at, || {
-                    // SAFETY: an open list, live buffers (the copy is held by the list).
-                    unsafe {
-                        l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                        l.list.SetComputeRootShaderResourceView(1, source);
-                        l.list.SetComputeRootUnorderedAccessView(2, base + at);
-                        l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
-                    }
-                    C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
-                    C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
-                });
-                job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = gpu;
-                at += (u64::from(vertices) * 12).next_multiple_of(256);
-            }
-        }
-        passes = true;
-        written.push(out);
-    } else if decoded > 0 {
-        // No buffer: the structures with packed indices or quantised positions get none.
+    if decoded > 0 && out.is_none() {
+        // No buffer: the structures with indices or quantised positions to decode in it get none.
         jobs.retain(|j| {
-            if j.decodes.is_empty() && j.positions.is_empty() {
+            if (!in_call(j) || j.decodes.is_empty()) && j.positions.is_empty() {
                 return true;
             }
             discard(j.dest);
             false
         });
+    }
+    let has_decodes = jobs.iter().any(|j| j.kept.is_none() && !j.decodes.is_empty());
+    let has_positions = jobs.iter().any(|j| !j.positions.is_empty());
+    if (has_decodes && (out.is_some() || kept_out.is_some())) || (has_positions && out.is_some()) {
+        // The decoders can read title shader writes, just like the builds.
+        // SAFETY: an open list; prior title writes to vertex and index inputs are unknown.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        let mut call = out.as_ref().map(|o| (unsafe { o.GetGPUVirtualAddress() }, 0u64));
+        let mut own = kept_out.as_ref().map(|o| (unsafe { o.GetGPUVirtualAddress() }, 0u64));
+        if has_decodes {
+            ready.decode.bind(l);
+            let mut indices = LastDecode::default();
+            for job in &mut jobs {
+                if job.kept.is_some() || job.decodes.is_empty() {
+                    continue;
+                }
+                let keep = kept_out.is_some() && keeps(job);
+                let mut at_kept = Vec::new();
+                for &(g, (source, bias), triangles, swap, ib_bytes) in &job.decodes {
+                    // SAFETY: geometry() produces only triangle descriptions.
+                    let vertex_count = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
+                    let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
+                    let gpu = if keep {
+                        let Some((base, at)) = own.as_mut() else { break };
+                        let to = *base + *at;
+                        // SAFETY: an open list, live buffers (the copy is held by the list).
+                        unsafe {
+                            l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+                            l.list.SetComputeRootShaderResourceView(1, source);
+                            l.list.SetComputeRootUnorderedAccessView(2, to);
+                            l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                        }
+                        C[C_DECODED].fetch_add(1, Ordering::Relaxed);
+                        *at += decoded_indices(triangles);
+                        at_kept.push((g, to, triangles, swap));
+                        to
+                    } else {
+                        let Some((base, at)) = call.as_mut() else { break };
+                        let to = *base + *at;
+                        let gpu = indices.output(source, constants, to, || {
+                            // SAFETY: an open list, live buffers (the copy is held by the list).
+                            unsafe {
+                                l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+                                l.list.SetComputeRootShaderResourceView(1, source);
+                                l.list.SetComputeRootUnorderedAccessView(2, to);
+                                l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                            }
+                            C[C_DECODED].fetch_add(1, Ordering::Relaxed);
+                        });
+                        *at += decoded_indices(triangles);
+                        gpu
+                    };
+                    job.geometries[g].Anonymous.Triangles.IndexBuffer = gpu;
+                }
+                if keep && let Some(resource) = kept_out.as_ref() && !at_kept.is_empty() {
+                    job.kept = Some(Arc::new(Kept { resource: resource.clone(), at: at_kept }));
+                }
+            }
+            passes = true;
+        }
+        if has_positions && let Some((base, at)) = call.as_mut() {
+            ready.positions.bind(l);
+            let mut positions = LastDecode::default();
+            for job in &mut jobs {
+                for &(g, (source, bias), vertices, stride) in &job.positions {
+                    let constants = [vertices, stride, bias as u32, 0];
+                    let to = *base + *at;
+                    let gpu = positions.output(source, constants, to, || {
+                        // SAFETY: an open list, live buffers (the copy is held by the list).
+                        unsafe {
+                            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                            l.list.SetComputeRootShaderResourceView(1, source);
+                            l.list.SetComputeRootUnorderedAccessView(2, to);
+                            l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                        }
+                        C[C_POSITIONS].fetch_add(1, Ordering::Relaxed);
+                        C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
+                    });
+                    job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = gpu;
+                    *at += (u64::from(vertices) * 12).next_multiple_of(256);
+                }
+            }
+            passes = true;
+        }
+        if let Some(o) = out {
+            written.push(o);
+        }
+        if let Some(o) = kept_out {
+            written.push(o);
+        }
     }
     // Snapshot only earlier BLAS commands. Defer writes to persistent instance
     // arrays until every accepted build has scratch and a destination.
@@ -5275,6 +5363,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     compacted: None,
                     refitted: updating,
                     updated: None,
+                    indices: job.kept.clone(),
                 },
             });
         }
