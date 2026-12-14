@@ -148,6 +148,11 @@ struct Heaps {
     // after GPU retirement. Rejected trial placements never become pieces.
     UINT64 revision[5] = {};
     std::atomic<UINT64> sparse_scan{0};
+    // Track whether the device supports 4 KiB small-resource placement alignment.
+    // On vkd3d-proton every 4 KiB probe fails; after 64 consecutive misses with 0 hits,
+    // skip the redundant cache lock / GetResourceAllocationInfo round-trip.
+    std::atomic<uint32_t> small_misses{0};
+    std::atomic<bool> small_ok{false};
     UINT32 keep_empty_secs = 0;
     struct Quarantined {
         D3D12MA::Allocation* allocation;
@@ -397,12 +402,20 @@ static bool on_4k(Heaps* heaps, ID3D12Device* device, D3D12_RESOURCE_DESC* desc,
         desc->Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
         (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
         return false;
+    if (!heaps->small_ok.load(std::memory_order_relaxed) &&
+        heaps->small_misses.load(std::memory_order_relaxed) >= 64) {
+        return false;
+    }
     desc->Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
     const D3D12_RESOURCE_ALLOCATION_INFO on = allocation_info(heaps, device, desc);
     if (on.SizeInBytes != UINT64_MAX && on.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
         on.SizeInBytes < whole->SizeInBytes) {
+        heaps->small_ok.store(true, std::memory_order_relaxed);
         *whole = on;
         return true;
+    }
+    if (!heaps->small_ok.load(std::memory_order_relaxed)) {
+        heaps->small_misses.fetch_add(1, std::memory_order_relaxed);
     }
     desc->Alignment = 0;
     return false;
@@ -450,15 +463,25 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
         *how = 2;
     } else {
         pool = pool_for(target, on_small, info->SizeInBytes);
+        // D3D12MA::BlockVector::AllocatePage always searches all existing blocks before
+        // allocating a new heap when BlockSize != 0. Calling AllocateMemory once avoids
+        // scanning every fragmented block twice when `!grow`.
         D3D12MA::ALLOCATION_DESC in = {};
         in.CustomPool = heaps->pools[pool];
-        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
-                   (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
+        in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+        UINT64 blocks_before = 0;
+        if (!grow) {
+            D3D12MA::Statistics s = {};
+            heaps->allocator->GetLocalStatistics(&s);
+            blocks_before = s.BlockBytes;
+        }
         hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-        if (FAILED(hr) && !grow) {
-            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
-            hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
-            *how = 1;
+        if (SUCCEEDED(hr) && !grow) {
+            D3D12MA::Statistics s = {};
+            heaps->allocator->GetLocalStatistics(&s);
+            if (s.BlockBytes > blocks_before) {
+                *how = 1;
+            }
         }
     }
     if (FAILED(hr)) return hr;
@@ -506,10 +529,10 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
 // allocator's own counts; no pass over its heaps).
 extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
-    D3D12MA::Budget own = {};
-    heaps->allocator->GetBudget(&own, nullptr);
-    *all = own.Stats.BlockBytes;
-    *taken = own.Stats.AllocationBytes;
+    D3D12MA::Statistics own = {};
+    heaps->allocator->GetLocalStatistics(&own);
+    *all = own.BlockBytes;
+    *taken = own.AllocationBytes;
 }
 
 // Where `texture`'s piece lies: its heap (as a number; 0 for a texture with a heap of its own or not
