@@ -3842,6 +3842,101 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
 /// build sets later (transforms, decoded indices and positions, the instances) present.
+const PREBUILD_CACHE_CAP: usize = 8192;
+
+/// D3D12 prebuild reads no GPU address — only presence (non-zero) and scalar fields matter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct GeomPrebuildKey {
+    flags: i32,
+    has_transform: bool,
+    index_format: i32,
+    vertex_format: i32,
+    index_count: u32,
+    vertex_count: u32,
+    has_index_buffer: bool,
+    has_vertex_buffer: bool,
+    stride: u64,
+}
+
+impl GeomPrebuildKey {
+    fn from_desc(desc: &D3D12_RAYTRACING_GEOMETRY_DESC) -> Self {
+        // SAFETY: all host geometries built by `rt` are `TRIANGLES`.
+        let t = unsafe { &desc.Anonymous.Triangles };
+        Self {
+            flags: desc.Flags.0,
+            has_transform: t.Transform3x4 != 0,
+            index_format: t.IndexFormat.0,
+            vertex_format: t.VertexFormat.0,
+            index_count: t.IndexCount,
+            vertex_count: t.VertexCount,
+            has_index_buffer: t.IndexBuffer != 0,
+            has_vertex_buffer: t.VertexBuffer.StartAddress != 0,
+            stride: t.VertexBuffer.StrideInBytes,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PrebuildKey {
+    Top { flags: u32, count: u32 },
+    BottomEmpty { flags: u32 },
+    BottomOne { flags: u32, geom: GeomPrebuildKey },
+    BottomMany { flags: u32, geoms: Box<[GeomPrebuildKey]> },
+}
+
+fn prebuild_cache() -> &'static std::sync::RwLock<crate::host::FastMap<PrebuildKey, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>> {
+    static CACHE: OnceLock<std::sync::RwLock<crate::host::FastMap<PrebuildKey, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(crate::host::FastMap::default()))
+}
+
+fn prebuild_cache_get(key: &PrebuildKey) -> Option<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO> {
+    prebuild_cache().read().unwrap_or_else(|e| e.into_inner()).get(key).copied()
+}
+
+fn prebuild_cache_put(key: PrebuildKey, info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO) {
+    let mut map = prebuild_cache().write().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= PREBUILD_CACHE_CAP && !map.contains_key(&key) {
+        map.clear();
+    }
+    map.insert(key, info);
+}
+
+fn prebuild_key_for_job(job: &Job, flags: u32) -> PrebuildKey {
+    if job.top {
+        return PrebuildKey::Top { flags, count: job.count };
+    }
+    match job.geometries.len() {
+        0 => PrebuildKey::BottomEmpty { flags },
+        1 => {
+            let mut g = GeomPrebuildKey::from_desc(&job.geometries[0]);
+            if job.transforms.iter().any(|t| t.0 == 0) {
+                g.has_transform = true;
+            }
+            if job.decodes.iter().any(|d| d.0 == 0) {
+                g.has_index_buffer = true;
+            }
+            if job.positions.iter().any(|p| p.0 == 0) {
+                g.has_vertex_buffer = true;
+            }
+            PrebuildKey::BottomOne { flags, geom: g }
+        }
+        _ => {
+            let mut geoms: Vec<GeomPrebuildKey> = job.geometries.iter().map(GeomPrebuildKey::from_desc).collect();
+            for t in &job.transforms {
+                geoms[t.0].has_transform = true;
+            }
+            for d in &job.decodes {
+                geoms[d.0].has_index_buffer = true;
+            }
+            for p in &job.positions {
+                geoms[p.0].has_vertex_buffer = true;
+            }
+            PrebuildKey::BottomMany { flags, geoms: geoms.into_boxed_slice() }
+        }
+    }
+}
+
 fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
     let mut geometries = job.geometries.clone();
@@ -3854,13 +3949,20 @@ fn size_job(ready: &Ready, job: &mut Job) {
     for g in job.positions.iter().map(|p| p.0) {
         geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
-    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     // Recording fills in GPU addresses but preserves the presence of each
     // transform. Only presence, never the stand-in address, enters the hash.
     job.geom_sig = geom_signature(job.top, job.count, &geometries);
-    let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, &geometries, instances);
+    let flags = job.flags & !PERFORM_UPDATE;
+    let key = prebuild_key_for_job(job, flags);
+    if let Some(info) = prebuild_cache_get(&key) {
+        job.info = info;
+        return;
+    }
+    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+    let inputs = host_inputs(job.top, flags, job.count, &geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    prebuild_cache_put(key, job.info);
 }
 
 thread_local! {
@@ -4316,23 +4418,67 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
     let stand_in = ready.empty_gpu;
     let sized = header(inputs).and_then(|h| {
-        let mut geometries = Vec::new();
-        if !h.top {
-            for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
-                geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
+        let count = h.count.min(MOST_GEOMETRIES);
+        if h.top {
+            let key = PrebuildKey::Top { flags: h.flags, count: h.count };
+            if let Some(info) = prebuild_cache_get(&key) {
+                return Ok((true, Some(h.count), info, false));
             }
+            let instances = if h.count > 0 { stand_in } else { 0 };
+            let inputs = host_inputs(true, h.flags, h.count, &[], instances);
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            prebuild_cache_put(key, info);
+            return Ok((true, Some(h.count), info, true));
         }
-        let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+        if count == 0 {
+            let key = PrebuildKey::BottomEmpty { flags: h.flags };
+            if let Some(info) = prebuild_cache_get(&key) {
+                return Ok((false, None, info, false));
+            }
+            let inputs = host_inputs(false, h.flags, 0, &[], 0);
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            prebuild_cache_put(key, info);
+            return Ok((false, None, info, true));
+        }
+        if count == 1 {
+            let desc = describe(h.descs, stand_in)?.desc;
+            let key = PrebuildKey::BottomOne { flags: h.flags, geom: GeomPrebuildKey::from_desc(&desc) };
+            if let Some(info) = prebuild_cache_get(&key) {
+                return Ok((false, None, info, false));
+            }
+            let inputs = host_inputs(false, h.flags, h.count, std::slice::from_ref(&desc), 0);
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            prebuild_cache_put(key, info);
+            return Ok((false, None, info, true));
+        }
+        let mut geometries = Vec::with_capacity(count as usize);
+        let mut geom_keys = Vec::with_capacity(count as usize);
+        for i in 0..u64::from(count) {
+            let desc = describe(h.descs + i * 56, stand_in)?.desc;
+            geom_keys.push(GeomPrebuildKey::from_desc(&desc));
+            geometries.push(desc);
+        }
+        let key = PrebuildKey::BottomMany { flags: h.flags, geoms: geom_keys.into_boxed_slice() };
+        if let Some(info) = prebuild_cache_get(&key) {
+            return Ok((false, None, info, false));
+        }
+        let inputs = host_inputs(false, h.flags, h.count, &geometries, 0);
         let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
         // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
         unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-        Ok((h.top, h.top.then_some(h.count), info))
+        prebuild_cache_put(key, info);
+        Ok((false, None, info, true))
     });
     match sized {
-        Ok((top, top_count, info)) => {
+        Ok((top, top_count, info, missed)) => {
             C[if top { C_PREBUILD_TOP } else { C_PREBUILD_BOTTOM }].fetch_add(1, Ordering::Relaxed);
-            if let Some(count) = top_count.filter(|_| info.ResultDataMaxSizeInBytes > 0) {
+            if missed && let Some(count) = top_count.filter(|_| info.ResultDataMaxSizeInBytes > 0) {
                 let mut asked = top_asks();
                 let most = asked.entry(info.ResultDataMaxSizeInBytes).or_insert(0);
                 *most = (*most).max(count);

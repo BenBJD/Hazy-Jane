@@ -587,6 +587,11 @@ fn make_upload(want: Want) -> Option<Made> {
 /// made with the new memory, which replaces the current buffer only if that
 /// still lacks room (another cut may have made one meanwhile; the spare is
 /// let go after the lock).
+/// Serialises `Want::Upload` arena creations so concurrent callers hitting a
+/// full upload buffer allocate once instead of convoying behind the driver's
+/// memory-allocation lock. Lock order: `UPLOAD_MAKE` -> `STATE`.
+static UPLOAD_MAKE: Mutex<()> = Mutex::new(());
+
 fn upload(len: u64) -> Option<Cut> {
     let want = {
         let mut g = state();
@@ -595,10 +600,21 @@ fn upload(len: u64) -> Option<Cut> {
             Err(want) => want,
         }
     };
+    let _upload_guard = if matches!(want, Want::Upload) {
+        let guard = UPLOAD_MAKE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = state();
+        if let Ok((cut, _)) = g.get_or_insert_with(State::default).cut(len, None) {
+            return Some(cut);
+        }
+        Some(guard)
+    } else {
+        None
+    };
     let made = make_upload(want)?;
     let mut g = state();
     let (cut, spare) = g.get_or_insert_with(State::default).cut(len, Some(made)).ok()?;
     drop(g);
+    drop(_upload_guard);
     drop(spare);
     Some(cut)
 }
