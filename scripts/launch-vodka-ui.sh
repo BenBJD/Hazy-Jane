@@ -20,6 +20,7 @@ export SDL_JOYSTICK_DISABLE_UDEV="${SDL_JOYSTICK_DISABLE_UDEV:-1}"
 # 8 GB 3060 Ti VRAM headroom (~1 GB saved vs whole buffers + 512 MB RT positions)
 export LARP_WINE_NO_SPARSE="${LARP_WINE_NO_SPARSE:-0}"
 export LARP_RT_POSITIONS_MB="${LARP_RT_POSITIONS_MB:-256}"
+export LARP_TEX_HEAP_KEEP_SECS="${LARP_TEX_HEAP_KEEP_SECS:-10}"
 
 mkdir -p "$STAGE/linux" "$STAGE/shader-replace"
 cp -u "$NATIVE_BIN" "$STAGE/larp-launcher"
