@@ -57,6 +57,20 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_piece(
+        heaps: *mut c_void,
+        size: u64,
+        alignment: u64,
+        target: i32,
+        small: i32,
+        grow: i32,
+        piece: *mut *mut c_void,
+        heap: *mut *mut c_void,
+        offset: *mut u64,
+        how: *mut u32,
+    ) -> HRESULT;
+    fn larp_d3d12ma_attach(piece: *mut c_void, texture: *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_let_go(piece: *mut c_void);
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
     fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
@@ -229,6 +243,182 @@ pub(crate) fn texture(
     crate::made::at("texture placed in a heap", bytes);
     // SAFETY: a reference the call gave us.
     Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+}
+
+/// Whether the title's texture objects that would be committed are placed
+/// in the pools' heaps instead ([`title_piece`]): `LARP_TITLE_TEXTURES_IN_HEAPS`
+/// (opt-in: `1`, `on`, `true` or `yes`), and only under Wine, where
+/// vkd3d-proton frees a committed texture's chunk with its last texture
+/// (#1181). On native Windows the switch is ignored: committed, as before.
+pub(crate) fn title_textures_in_heaps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = title_textures_flag(std::env::var("LARP_TITLE_TEXTURES_IN_HEAPS").ok().as_deref());
+        let on = asked && crate::host::on_wine();
+        if asked {
+            tracing::info!(
+                on,
+                wine = crate::host::on_wine(),
+                "title textures: texture objects (not targets) placed in the layer's heaps that stay, not \
+                 committed (LARP_TITLE_TEXTURES_IN_HEAPS; under Wine only)"
+            );
+        }
+        on
+    })
+}
+
+/// `LARP_TITLE_TEXTURES_IN_HEAPS` read: off unless `1`, `on`, `true` or `yes`.
+fn title_textures_flag(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+/// A piece of a heap of the pools for a title's texture object, which the
+/// caller places in it (`crate::resource` `host_texture`) and then gives the
+/// piece to ([`Piece::attach`]).
+pub(crate) struct Piece {
+    piece: *mut c_void,
+    heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
+    offset: u64,
+}
+
+impl Piece {
+    pub(crate) fn heap(&self) -> &windows::Win32::Graphics::Direct3D12::ID3D12Heap {
+        &self.heap
+    }
+
+    pub(crate) fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    /// `texture`, placed in the piece, holds it until the host destroys it.
+    /// `false` where it cannot be made to: the caller lets the texture go.
+    pub(crate) fn attach(mut self, texture: &ID3D12Resource) -> bool {
+        let piece = std::mem::replace(&mut self.piece, std::ptr::null_mut());
+        // SAFETY: a piece of ours and a live texture; the call takes our
+        // reference on the piece.
+        unsafe { larp_d3d12ma_attach(piece, texture.as_raw()) }.is_ok()
+    }
+}
+
+impl Drop for Piece {
+    fn drop(&mut self) {
+        if !self.piece.is_null() {
+            // SAFETY: a piece of ours no texture took.
+            unsafe { larp_d3d12ma_let_go(self.piece) };
+        }
+    }
+}
+
+/// A piece for a texture of `desc` (castable to `casts`), where it fits a
+/// heap (larger ones stay committed). Render and depth targets stay committed.
+pub(crate) fn title_piece(
+    host: &crate::host::Host,
+    desc: &mut windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1,
+    casts: &[u32],
+) -> Option<Piece> {
+    if !title_textures_in_heaps() {
+        return None;
+    }
+    let allocator = allocator(host)?;
+    let (size, alignment) = if casts.is_empty() {
+        // SAFETY: a plain query on a live device.
+        let info = unsafe { host.device.GetResourceAllocationInfo(0, &[plain_desc(desc)]) };
+        (info.SizeInBytes, info.Alignment)
+    } else {
+        crate::poolheap::castable_info(host, &plain_desc(desc), casts)?
+    };
+    piece_for(allocator, &host.device, desc, size, alignment, casts.is_empty(), crate::cardmem::may_grow(allocator.block))
+}
+
+fn plain_desc(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: d.Dimension,
+        Alignment: d.Alignment,
+        Width: d.Width,
+        Height: d.Height,
+        DepthOrArraySize: d.DepthOrArraySize,
+        MipLevels: d.MipLevels,
+        Format: d.Format,
+        SampleDesc: d.SampleDesc,
+        Layout: d.Layout,
+        Flags: d.Flags,
+    }
+}
+
+fn piece_for(
+    allocator: &Allocator,
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    desc: &mut windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1,
+    mut size: u64,
+    mut alignment: u64,
+    uncast: bool,
+    grow: bool,
+) -> Option<Piece> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_TEXTURE_LAYOUT_UNKNOWN, ID3D12Heap,
+    };
+    if size == u64::MAX || alignment == 0 || size > allocator.block || desc.SampleDesc.Count > 1 {
+        return None;
+    }
+    let target =
+        (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 != 0;
+    if target {
+        return None;
+    }
+    let mut small = false;
+    if !target
+        && uncast
+        && size <= 128 << 10
+        && desc.Alignment == 0
+        && desc.SampleDesc.Count == 1
+        && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
+    {
+        let mut on = plain_desc(desc);
+        on.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+        // SAFETY: as above.
+        let info = unsafe { device.GetResourceAllocationInfo(0, &[on]) };
+        if info.SizeInBytes != u64::MAX && info.Alignment == on.Alignment && info.SizeInBytes < size {
+            (size, alignment, small) = (info.SizeInBytes, info.Alignment, true);
+            desc.Alignment = on.Alignment;
+        }
+    }
+    let (mut piece, mut heap, mut offset, mut how) = (std::ptr::null_mut(), std::ptr::null_mut(), 0u64, 0u32);
+    // SAFETY: the allocator is live; the out pointers are ours.
+    let taken = unsafe {
+        larp_d3d12ma_piece(
+            allocator.raw,
+            size,
+            alignment,
+            target.into(),
+            small.into(),
+            grow.into(),
+            &mut piece,
+            &mut heap,
+            &mut offset,
+            &mut how,
+        )
+    };
+    if taken.is_err() || piece.is_null() {
+        desc.Alignment = 0;
+        return None;
+    }
+    // SAFETY: the piece's heap, live while the piece is; the clone is a
+    // reference of our own.
+    let Some(heap) = (unsafe { ID3D12Heap::from_raw_borrowed(&heap) }).cloned() else {
+        // SAFETY: a piece of ours.
+        unsafe { larp_d3d12ma_let_go(piece) };
+        desc.Alignment = 0;
+        return None;
+    };
+    match how & 3 {
+        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
+        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
+        _ => {}
+    }
+    crate::cardmem::add(crate::cardmem::PLACED, 1);
+    crate::made::at("title texture placed in a heap", size);
+    Some(Piece { piece, heap, offset })
 }
 
 /// The bytes of the heaps on the card and, of them, those in pieces taken
