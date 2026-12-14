@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Minimal Linux/Proton environment wrapper for VODKA's desktop launcher UI.
-# Stages a clean portable layout in ~/.local/share/vodka/app for the native
-# Tauri larp-launcher (which expects vodka.exe, shader-replace/, and linux/*.sh
-# beside the binary), falling back to linux/launcher.py if not built.
+# Minimal Linux/Proton environment wrapper for VODKA's native Tauri launcher.
+# Stages a clean portable layout in ~/.local/share/vodka/app (vodka.exe,
+# shader-replace/, and linux/*.sh beside larp-launcher) before launching.
 
 set -euo pipefail
 
@@ -18,13 +17,14 @@ export VKD3D_CONFIG="${VKD3D_CONFIG:-no_descriptor_heap,pipeline_library_app_cac
 export VKD3D_DISABLE_EXTENSIONS="${VKD3D_DISABLE_EXTENSIONS:-VK_NV_raw_access_chains}"
 export SDL_JOYSTICK_DISABLE_UDEV="${SDL_JOYSTICK_DISABLE_UDEV:-1}"
 
-if [[ -x "$NATIVE_BIN" && -f "$VODKA_EXE" ]]; then
-    mkdir -p "$STAGE/linux" "$STAGE/shader-replace"
-    cp -u "$NATIVE_BIN" "$STAGE/larp-launcher"
-    cp -u "$VODKA_EXE" "$STAGE/vodka.exe"
-    [[ -f "$D3DCOMPILER" ]] && cp -u "$D3DCOMPILER" "$STAGE/d3dcompiler_47.dll"
-    cp -u "$ROOT/linux/run.sh" "$ROOT/linux/setup.sh" "$ROOT/linux/common.sh" "$STAGE/linux/"
-    cp -au "$SHADERS/." "$STAGE/shader-replace/"
-    exec "$STAGE/larp-launcher" "$@"
-fi
-exec python3 -B "$ROOT/linux/launcher.py" "$@"
+# 8 GB 3060 Ti VRAM headroom (~1 GB saved vs whole buffers + 512 MB RT positions)
+export LARP_WINE_NO_SPARSE="${LARP_WINE_NO_SPARSE:-0}"
+export LARP_RT_POSITIONS_MB="${LARP_RT_POSITIONS_MB:-256}"
+
+mkdir -p "$STAGE/linux" "$STAGE/shader-replace"
+cp -u "$NATIVE_BIN" "$STAGE/larp-launcher"
+cp -u "$VODKA_EXE" "$STAGE/vodka.exe"
+[[ -f "$D3DCOMPILER" ]] && cp -u "$D3DCOMPILER" "$STAGE/d3dcompiler_47.dll"
+cp -u "$ROOT/linux/run.sh" "$ROOT/linux/setup.sh" "$ROOT/linux/common.sh" "$STAGE/linux/"
+cp -au "$SHADERS/." "$STAGE/shader-replace/"
+exec "$STAGE/larp-launcher" "$@"
