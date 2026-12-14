@@ -16083,6 +16083,7 @@ impl Meter {
             crate::pager::line(frames);
             crate::mips::line(frames);
             crate::slotfree::line(frames);
+            crate::texevents::view_age_line();
             #[cfg(feature = "diagnostics")]
             crate::shows::line();
             #[cfg(feature = "diagnostics")]
@@ -18183,6 +18184,26 @@ impl Drop for PerMonitorDpiAwareness {
 
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
+/// Borderless window style: strips frame bits, and on Wine also clears
+/// `WS_MAXIMIZE` and sets `WS_POPUP` so Wayland/KWin/Hyprland treat it as true
+/// borderless fullscreen without the 80 ms maximize/fullscreen loop
+/// (larpcity/larp#4195, #6415).
+fn borderless_style(style: isize, wine: bool) -> isize {
+    let frame = WS_OVERLAPPEDWINDOW.0 as isize;
+    let stripped = style & !frame;
+    if wine {
+        (stripped & !(WS_MAXIMIZE.0 as isize)) | (WS_POPUP.0 as isize)
+    } else {
+        stripped
+    }
+}
+
+/// Restored windowed style: preserves live `WS_VISIBLE` when restoring a style
+/// captured before `ShowWindow` (larpcity/larp#4195).
+fn restored_style(saved: isize, current: isize) -> isize {
+    saved | (current & (WS_VISIBLE.0 as isize))
+}
+
 fn switch_borderless(hwnd: HWND) {
     let _dpi = PerMonitorDpiAwareness::enter();
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
@@ -18192,7 +18213,8 @@ fn switch_borderless(hwnd: HWND) {
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
             hide_backdrop();
-            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
+            let current = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, restored_style(was.style, current));
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
             // The frame put back is drawn; clear HWND_TOPMOST if composed flip set it.
@@ -18215,12 +18237,12 @@ fn switch_borderless(hwnd: HWND) {
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let frame = WS_OVERLAPPEDWINDOW.0 as isize;
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, borderless_style(style, on_wine()));
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let Some(fit) = fit_borderless(hwnd) else {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            let current = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, restored_style(style, current));
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
             tracing::warn!("display mode: the window's monitor is not known; staying windowed");
             return;
