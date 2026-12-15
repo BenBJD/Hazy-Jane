@@ -65,17 +65,38 @@ pub(crate) mod seen;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rings;
 
-/// `LARP_OBJECT_DIRECT=1` (opt-in, default off; LarpCity #5707): an
+#[cfg(test)]
+static DIRECT_TEST_OFF: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) struct DirectOffGuard(bool);
+
+#[cfg(test)]
+impl Drop for DirectOffGuard {
+    fn drop(&mut self) {
+        DIRECT_TEST_OFF.store(self.0, Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn disable_direct_for_test() -> DirectOffGuard {
+    DirectOffGuard(DIRECT_TEST_OFF.swap(true, Relaxed))
+}
+
+/// `LARP_OBJECT_DIRECT` (default on; `0`/`off`/`false`/`no` disables): an
 /// object's copy in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`),
 /// written in place at first use and a write lock's close where safe
-/// (`crate::shadow::objdirect`). Read once.
+/// (`crate::shadow::objdirect`). Hosts without GPU upload heaps fall back to
+/// the copy queue regardless. Read once.
 pub(crate) fn direct_wanted() -> bool {
+    #[cfg(test)]
+    if DIRECT_TEST_OFF.load(Relaxed) {
+        return false;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var("LARP_OBJECT_DIRECT").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
-        })
+        !std::env::var("LARP_OBJECT_DIRECT")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
     })
 }
 

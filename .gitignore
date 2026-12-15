@@ -1,4 +1,5 @@
 /target/
+/target-tracy/
 /dist/
 /Run-Bench.ps1
 node_modules/

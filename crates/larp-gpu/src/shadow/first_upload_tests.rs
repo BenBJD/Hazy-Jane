@@ -60,6 +60,7 @@ pub(crate) fn with_object(test: impl FnOnce(&mut [u8])) {
         }
     }
 
+    let _direct_off = bufobj::disable_direct_for_test();
     assert!(!bufobj::direct_wanted(), "run without LARP_OBJECT_DIRECT");
     assert!(super::buffers().is_empty() && !super::owned_sends_waiting(), "run in isolation");
     let mut bytes = vec![0x35u8; 5 << 20];

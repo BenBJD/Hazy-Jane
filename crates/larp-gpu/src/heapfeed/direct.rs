@@ -56,8 +56,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
-/// size from address 0.
-const SPAN: usize = 64 << 10;
+/// size from address 0. 4 KiB keeps the table at ~712 KiB for a 174 MiB fed
+/// heap while avoiding 64 KiB false-conflict cascades across disjoint writes.
+const SPAN: usize = 4 << 10;
 
 /// Opt-in CPU-mapped card memory (`LARP_HEAP_DIRECT=1|on|true|auto`;
 /// adapted from VGLALALA/vodka-rdna#79, @ddxsuperman). Defaults off because
@@ -532,6 +533,22 @@ mod tests {
     fn no_upload_heaps_falls_back_to_the_copy_queue() {
         assert!(!mapped_heap_allowed(false));
         assert!(mapped_heap_allowed(true));
+    }
+
+    #[test]
+    fn direct_opt_in_and_4kib_stripe_isolation() {
+        assert!(!super::requested(None));
+        assert!(super::requested(Some("1")));
+        assert!(!super::requested(Some("0")));
+        assert!(!super::requested(Some("off")));
+        assert!(!super::requested(Some("FALSE")));
+        assert_eq!(SPAN, 4096);
+        let m = Marks::new(16 * SPAN);
+        m.sent([(0, (16 * SPAN) as u64)].into_iter(), 1);
+        // A pending fallback copy in stripe 0 must not poison an unrelated write 4 KiB away.
+        m.queued(0, 128);
+        assert_eq!(m.check(0, 128, 2, 2), Verdict::CopyPending);
+        assert_eq!(m.check(4096, 4096 + 128, 2, 2), Verdict::InPlace);
     }
 
     #[test]
