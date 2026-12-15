@@ -2373,33 +2373,28 @@ impl HostHeap {
         self.keep(index, None);
     }
 
-    /// Copies the view of slot `from` to slot `to` (a dynamic one a list
-    /// holds), with what the heap's tables say of it.
-    pub(crate) fn copy_slot(&self, to: u32, from: u32) {
-        let Some(host) = host() else { return };
-        let Some(shadow) = &self.shadow else { return };
-        // SAFETY: the dynamic destination is distinct from the source. Publish
-        // from the copied CPU slot so it can itself be a later source.
-        unsafe {
-            host.device.CopyDescriptorsSimple(
-                1, shadow.at(to), shadow.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            );
-        }
-        self.publish_slot(to);
-        self.set_shift(to, u32::from(self.slot_shift(from)));
-        self.set_slot_shape(to, self.slot_shape(from));
-    }
-
-    /// Copies `from_slots` into consecutive dynamic slots starting at `first`
-    /// in the CPU shadow, publishing each completed batch to the visible heap.
+    /// Copies `from_slots` directly from the CPU shadow heap into consecutive
+    /// dynamic slots starting at `first` in the shader-visible heap. Dynamic
+    /// bundle slots are bound directly to root tables and never copied from,
+    /// avoiding a redundant shadow-to-shadow copy and unused shift/shape writes.
     pub(crate) fn copy_bundle(&self, first: u32, from_slots: &[u32]) {
-        match from_slots {
-            [] => return,
-            &[from] => return self.copy_slot(first, from),
-            _ => {}
+        if from_slots.is_empty() {
+            return;
         }
         let Some(shadow) = &self.shadow else { return };
         let Some(host) = host() else { return };
+        if let &[from] = from_slots {
+            // SAFETY: CPU-only shadow source to disjoint shader-visible slot.
+            unsafe {
+                host.device.CopyDescriptorsSimple(
+                    1,
+                    self.cpu(first),
+                    shadow.at(from),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+            return;
+        }
         let mut src_handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
         let mut src_sizes = [1u32; 64];
         for (chunk_idx, chunk) in from_slots.chunks(64).enumerate() {
@@ -2414,14 +2409,10 @@ impl HostHeap {
                     src_sizes[ranges] = 1;
                     ranges += 1;
                 }
-                let to = dst_base + k as u32;
-                self.set_shift(to, u32::from(self.slot_shift(from)));
-                self.set_slot_shape(to, self.slot_shape(from));
             }
-            let dst_start = shadow.at(dst_base);
+            let dst_start = self.cpu(dst_base);
             let dst_count = n as u32;
-            // SAFETY: the new dynamic run is disjoint from the source slots.
-            // Both copies read only CPU descriptors, including chained copies.
+            // SAFETY: CPU-only shadow sources to disjoint shader-visible dynamic run.
             unsafe {
                 host.device.CopyDescriptors(
                     1,
@@ -2431,9 +2422,6 @@ impl HostHeap {
                     src_handles.as_ptr(),
                     Some(src_sizes.as_ptr()),
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                );
-                host.device.CopyDescriptorsSimple(
-                    dst_count, self.cpu(dst_base), dst_start, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 );
             }
         }

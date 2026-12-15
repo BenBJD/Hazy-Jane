@@ -243,13 +243,60 @@ impl Piece {
     }
 }
 
+/// Free unit runs of a large buffer, indexed both by starting unit (for
+/// O(log N) neighbor coalescing on release) and by `(len, first)` (for
+/// O(log N) best-fit allocation instead of O(N) linear scans).
+struct FreeRuns {
+    by_pos: BTreeMap<u32, u32>,
+    by_len: std::collections::BTreeSet<(u32, u32)>,
+}
+
+impl FreeRuns {
+    fn new(units: u32) -> Self {
+        let mut by_pos = BTreeMap::new();
+        let mut by_len = std::collections::BTreeSet::new();
+        by_pos.insert(0, units);
+        by_len.insert((units, 0));
+        Self { by_pos, by_len }
+    }
+
+    fn take(&mut self, n: u32) -> Option<u32> {
+        let &(len, first) = self.by_len.range((n, 0)..).next()?;
+        self.by_len.remove(&(len, first));
+        self.by_pos.remove(&first);
+        if len > n {
+            self.by_pos.insert(first + n, len - n);
+            self.by_len.insert((len - n, first + n));
+        }
+        Some(first)
+    }
+
+    fn give(&mut self, mut first: u32, mut n: u32) {
+        if let Some((&a, &len)) = self.by_pos.range(..first).next_back()
+            && a + len == first
+        {
+            self.by_pos.remove(&a);
+            self.by_len.remove(&(len, a));
+            first = a;
+            n += len;
+        }
+        if let Some(&len) = self.by_pos.get(&(first + n)) {
+            self.by_pos.remove(&(first + n));
+            self.by_len.remove(&(len, first + n));
+            n += len;
+        }
+        self.by_pos.insert(first, n);
+        self.by_len.insert((n, first));
+    }
+}
+
 /// A buffer of pieces: a large one (its free units) or one of its own.
 struct Buffer {
     resource: ID3D12Resource,
     /// The slots it takes.
     slots: u32,
     /// A large buffer's free units: first unit → units, apart.
-    free: Option<BTreeMap<u32, u32>>,
+    free: Option<FreeRuns>,
     /// A large buffer that is a reserved one: its memory follows its
     /// pieces' spans.
     sparse: Option<Arc<crate::sparse::Sparse>>,
@@ -435,7 +482,7 @@ impl State {
             }
             crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(|| FreeRuns::new(UNITS));
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -619,30 +666,14 @@ fn upload(len: u64) -> Option<Cut> {
     Some(cut)
 }
 
-/// `n` units from the first free run that has them.
-fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
-    let (&first, &len) = free.iter().find(|&(_, &len)| len >= n)?;
-    free.remove(&first);
-    if len > n {
-        free.insert(first + n, len - n);
-    }
-    Some(first)
+/// `n` units from the smallest free run that has them.
+fn take_units(free: &mut FreeRuns, n: u32) -> Option<u32> {
+    free.take(n)
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
-    {
-        free.remove(&a);
-        first = a;
-        n += len;
-    }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
-    }
-    free.insert(first, n);
+fn give(free: &mut FreeRuns, first: u32, n: u32) {
+    free.give(first, n);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -1529,5 +1560,31 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod free_runs_tests {
+    use super::FreeRuns;
+
+    #[test]
+    fn best_fit_and_coalescing() {
+        let mut free = FreeRuns::new(100);
+        let a = free.take(10).unwrap();
+        let b = free.take(20).unwrap();
+        let c = free.take(30).unwrap();
+        assert_eq!((a, b, c), (0, 10, 30));
+        // Free a (10) and c (30), keeping b allocated: two disjoint holes + tail (40).
+        free.give(a, 10);
+        free.give(c, 30);
+        // Request 25 -> best-fit picks hole c (30), leaving 5 at 55.
+        assert_eq!(free.take(25), Some(30));
+        // Request 5 -> exact fit picks 55.
+        assert_eq!(free.take(5), Some(55));
+        // Exhausting request fails cleanly.
+        assert_eq!(free.take(50), None);
+        // Freeing b coalesces with a (0..10) + b (10..30) -> 0..30.
+        free.give(b, 20);
+        assert_eq!(free.take(30), Some(0));
     }
 }
