@@ -1578,7 +1578,9 @@ impl Drop for Recording {
             };
             if !keep {
                 // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
-                unsafe { drop(Box::from_raw(inner.back as *mut List)) };
+                // Return its closed `HostList` and cleared `draw::State` to the
+                // global `IDLE` / `SPARE_STATES` pools instead of dropping them.
+                unsafe { super::retire_back_list(Box::from_raw(inner.back as *mut List)) };
             }
         }
         // A partial recording can still refer to its words while close flushes it.

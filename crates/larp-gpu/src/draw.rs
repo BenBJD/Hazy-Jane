@@ -771,6 +771,9 @@ pub(crate) struct State {
     /// (`promoted_srvs`, `promoted_table_srvs`, `promoted_bundle`, `promoted_cbvs`),
     /// invalidated in O(1) on any epoch, write, texture-readiness, heap, or reset change.
     promoted_stage_cache: PromotedStageCache,
+    /// True once [`State::clear`] has run and no recording has started since
+    /// ([`State::reset`]), letting pooled states skip a redundant second clear.
+    clean: bool,
 }
 
 /// Free-threaded D3D12 `IUnknown` hold buffered on `State` until list close/cut.
@@ -4227,8 +4230,17 @@ fn trace_graphics_bind(
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        self.clear();
+        self.clear_if_dirty();
+        self.clean = false;
         self.pipeline = pipeline as usize;
+    }
+
+    /// Runs [`State::clear`] unless the state was already cleared and has not
+    /// been opened for recording since.
+    pub(crate) fn clear_if_dirty(&mut self) {
+        if !self.clean {
+            self.clear();
+        }
     }
 
     /// What dropping it and taking `State::default()` did, keeping the
@@ -4330,6 +4342,7 @@ impl State {
             bundle_slots,
             bundle_scratch,
             promoted_stage_cache,
+            clean,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -4433,6 +4446,7 @@ impl State {
         *bundle_slots = SingleSlots::default();
         bundle_scratch.clear();
         promoted_stage_cache.invalidate();
+        *clean = true;
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock

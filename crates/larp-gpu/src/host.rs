@@ -2880,6 +2880,11 @@ pub(crate) struct HostList {
     /// Bitmask of optional mutex-protected fields touched since the last clear
     /// (`DIRTY_*`), so `clear()` and submission scans skip untouched mutexes.
     dirty: std::sync::atomic::AtomicU16,
+    /// True once [`HostList::clear`] has run (or on a newly created closed
+    /// list) and the list has not been opened since (`open_side`), so pooled
+    /// lists skip a redundant second `clear()` on [`HostList::reset`] or
+    /// [`HostList::release`].
+    clean: std::sync::atomic::AtomicBool,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
     /// The title's occlusion queries recorded into it (`crate::query`).
@@ -8476,6 +8481,7 @@ impl Host {
                 pending_barriers: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
                 dirty: std::sync::atomic::AtomicU16::new(0),
+                clean: std::sync::atomic::AtomicBool::new(!open),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
@@ -11823,26 +11829,10 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
-        // Drain the heap, pieces, and owned buffer uploads early into a single
-        // coalesced copy-queue command list so copy DMA overlaps submission prep
-        // without opening 3 separate copy lists or stalling Present (`skip_streaming`).
-        if !skip_streaming {
-            let mut early_copies = CopyBatch::new(this_submission);
-            if crate::heapfeed::queued() {
-                crate::submitzones::to(crate::submitzones::Place::SmallSend);
-                self.heap_send(this_submission, prelude_sends.as_mut(), Some(&mut early_copies));
-            }
-            if !own {
-                self.pieces_send(this_submission, Some(&mut early_copies));
-                if crate::shadow::owned_sends_waiting() {
-                    self.small_send(this_submission, prelude_sends.as_mut(), Some(&mut early_copies));
-                }
-            }
-            early_copies.finish(self);
-            if !own {
-                self.signal_copies();
-            }
-        }
+        // Copy-queue uploads (`pieces_send`, `small_send`, `heap_send`) are
+        // drained once into the coalesced `late_copies` batch below, after
+        // `run_deferred` and `object_written` finish queuing this submission's
+        // work, avoiding a redundant second drain and copy-queue submit.
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -13021,7 +13011,12 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self.finish_pending_close();
-        self.clear();
+        if self.clean.load(Ordering::Acquire) {
+            self._alive.used();
+            self.id.store(fresh_id(), Ordering::Relaxed);
+        } else {
+            self.clear();
+        }
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -13043,8 +13038,13 @@ impl HostList {
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
         self.finish_pending_close();
-        self.clear();
-        *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None];
+        if !self.clean.load(Ordering::Acquire) {
+            self.clear();
+        }
+        let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        if leases[0].is_some() || leases[1].is_some() {
+            *leases = [None, None];
+        }
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
@@ -13059,6 +13059,7 @@ impl HostList {
     /// the side's last recording gives its allocator back first. Only once
     /// the side's last submission has finished.
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+        self.clean.store(false, Ordering::Release);
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
         let kind = if self.compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
@@ -13157,6 +13158,7 @@ impl HostList {
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(&mut scratch.chunks);
         }
+        self.clean.store(true, Ordering::Release);
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -15554,7 +15556,7 @@ unsafe extern "system" {
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
-pub(crate) fn on_wine() -> bool {
+pub fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -15564,6 +15566,21 @@ pub(crate) fn on_wine() -> bool {
             !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
         }
     })
+}
+
+/// Lowers the calling background worker thread to `THREAD_PRIORITY_BELOW_NORMAL`
+/// when running under Wine on Linux, where default `RLIMIT_NICE=0` silently
+/// rejects `THREAD_PRIORITY_ABOVE_NORMAL` on `larp-list-*` translators.
+pub(crate) fn lower_background_priority_on_wine() {
+    if on_wine() {
+        // SAFETY: lowers only the calling background worker thread's priority.
+        unsafe {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+            };
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        }
+    }
 }
 
 /// Copies host memory into title memory after a submission (what shaders

@@ -34,7 +34,7 @@ use std::time::{Duration, Instant};
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 use windows_sys::Win32::System::Threading::{
-    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+    THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL,
 };
 
 mod inflate_cache;
@@ -595,15 +595,24 @@ fn burst_workers_for(base: usize, primary: usize, ecores: usize) -> usize {
 }
 
 /// Opt in to matching the list translators on busy CPUs (@marquezinii, #1276).
-/// Unset and unknown values keep normal priority without reading translator settings.
+/// Unset and unknown values keep normal priority on native Windows without
+/// reading translator settings. Under Wine, background storage workers use
+/// below-normal priority unless explicitly opted in.
 #[cfg(any(windows, test))]
-fn worker_priority(asked: Option<&str>, translators: impl FnOnce() -> i32) -> i32 {
+fn worker_priority_for(asked: Option<&str>, wine: bool, translators: impl FnOnce() -> i32) -> i32 {
     let opt_in = ["match", "above", "1", "on"];
     if asked.map(str::trim).is_some_and(|v| opt_in.iter().any(|s| v.eq_ignore_ascii_case(s))) {
         translators().max(0)
+    } else if wine {
+        THREAD_PRIORITY_BELOW_NORMAL
     } else {
         0
     }
+}
+
+#[cfg(test)]
+fn worker_priority(asked: Option<&str>, translators: impl FnOnce() -> i32) -> i32 {
+    worker_priority_for(asked, false, translators)
 }
 
 /// Spend the available spawn attempts on primaries first. A failed attempt
@@ -778,16 +787,17 @@ fn set_worker_priority(priority: i32, burst: bool) -> bool {
 /// Run the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler, burst: bool, reader: usize) {
     crate::modules::placement::bind_background_ecores(true);
+    let wine = larp_gpu::on_wine();
     static PRIORITY: OnceLock<(i32, bool)> = OnceLock::new();
     let (primary, auto) = *PRIORITY.get_or_init(|| {
         let asked = std::env::var("LARP_DSTORAGE_PRIORITY").ok();
         (
-            worker_priority(asked.as_deref(), larp_gpu::list::translator_priority),
+            worker_priority_for(asked.as_deref(), wine, larp_gpu::list::translator_priority),
             asked.is_none(),
         )
     });
     let base = if burst {
-        THREAD_PRIORITY_BELOW_NORMAL
+        if wine { THREAD_PRIORITY_LOWEST } else { THREAD_PRIORITY_BELOW_NORMAL }
     } else {
         primary
     };
@@ -2032,6 +2042,17 @@ mod queue_tests {
                 assert_eq!(worker_priority(Some(asked), || translators), translators.max(0));
             }
         }
+    }
+
+    #[test]
+    fn worker_priority_on_wine_lowers_unprivileged_default_unless_opted_in() {
+        for asked in [None, Some("normal"), Some("0"), Some("off"), Some("")] {
+            assert_eq!(
+                worker_priority_for(asked, true, || panic!("no opt-in")),
+                THREAD_PRIORITY_BELOW_NORMAL
+            );
+        }
+        assert_eq!(worker_priority_for(Some("match"), true, || 1), 1);
     }
 
     /// A mip buffer's destination is written whole: what the request does

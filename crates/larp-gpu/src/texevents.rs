@@ -1476,6 +1476,7 @@ pub(crate) fn start_texture_worker(name: &str) {
     if std::panic::catch_unwind(|| {
         larp_tracy::thread_name(name);
         crate::host::background_thread(true);
+        crate::host::lower_background_priority_on_wine();
     }).is_err() {
         tracing::warn!("{name}: background worker setup panicked, continuing");
     }

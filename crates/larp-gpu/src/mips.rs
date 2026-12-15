@@ -1830,6 +1830,7 @@ impl<T: Send + 'static> Ahead<T> {
         let (to, from) = mpsc::sync_channel::<T>(most);
         let run = move || {
             larp_tracy::thread_name(name);
+            crate::host::lower_background_priority_on_wine();
             let mut panics = 0u64;
             while let Ok(thing) = from.recv() {
                 if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
