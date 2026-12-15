@@ -444,9 +444,22 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
             )
         },
     );
+    let [owned_b, uploaded_b, card_b, mapped_b] = crate::shadow::copies_breakdown();
+    let [sv_live, sv_kept, sr_live, sr_kept] = crate::ownedslab::stats();
+    let copies_detail = format!(
+        "; copies detail MB: owned {}, uploaded {}, card_mirror {}, mapped_win {}, slab_vram {}/{}, slab_ram {}/{}",
+        mb(owned_b),
+        mb(uploaded_b),
+        mb(card_b),
+        mb(mapped_b),
+        mb(sv_live),
+        mb(sv_kept),
+        mb(sr_live),
+        mb(sr_kept),
+    );
     let msg = format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}{}",
         if passed { ", as the card's use passes its budget" } else { "" },
         mb(card),
         list(Place::Card),
@@ -456,6 +469,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
         list(Place::Pc),
         mb(a.free[1]),
         system,
+        copies_detail,
         match title_wc_heap_use() {
             Some([used, size, largest]) if size > 0 => format!(
                 "; the title's write-combined heap: {} of {} handed out, its largest allocation {}{}",

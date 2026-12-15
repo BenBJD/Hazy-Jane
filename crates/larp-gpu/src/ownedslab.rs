@@ -1,50 +1,44 @@
 //! Host copies of memory the GPU owns outside the title's alias pool
-//! (`crate::shadow`'s owned copies), placed in heaps shared by many.
+//! (`crate::shadow`'s owned and uploaded copies), placed in reusable heaps
+//! shared by many.
 //!
 //! Each such copy was a committed buffer of its own. Making one is a call
 //! into the kernel, 1 to 3 ms on an RTX 5060, on the title's render thread
-//! that binds the view asking for it. A frame reset made about 210 of them
-//! in one frame (190 to 370 ms of the reset's stall), and the world's entry
-//! 2,320 (640 ms). Placing a buffer in a heap made already takes
-//! microseconds.
+//! that binds the view asking for it. Placing a buffer in a heap made already
+//! takes microseconds.
 //!
-//! A copy is placed at the next free offset of the heap made last, and a
-//! range is never placed twice: a heap is zeroed when it is made, so a copy
-//! starts with zeroed bytes, as a committed buffer did. When a copy does not
-//! fit, a new heap is made and the last one is let go here: each placed copy
-//! holds its heap (`crate::poolheap::hold`), so a heap goes with the last
-//! copy in it, after the card is done with that copy. A copy larger than
-//! [`LARGEST`] is committed as before, and so is one whose heap or placement
-//! the host refuses.
-//!
-//! **What heaps keep.** A copy that lives on keeps its whole heap, with the
-//! ranges of copies gone before it. So the bytes of the copies alive
-//! (`Counts::live`) and of the heaps they keep (`Counts::kept`) are
-//! counted, and a heap is made only while the heaps kept, with it, stay
-//! within twice the copies alive and [`SLACK`] ([`may_grow`]). Past that a
-//! copy is committed on its own until copies are let go. So the heaps
-//! kept never pass twice the most bytes of copies alive at once, the slack
-//! and the heap being filled; a committed buffer each kept the bytes alive.
+//! Each 16 MiB heap tracks a monotonic virgin high-water offset (`bump`) and
+//! a coalescing free list (`free`) of previously used ranges below `bump`:
+//! - A range cut at `bump` (`dirty = false`) comes from virgin heap bytes
+//!   guaranteed zeroed by `CreateHeap`.
+//! - A range cut from `free` (`dirty = true`) reuses space whose prior
+//!   `ID3D12Resource` has already been destroyed by the host runtime (notified
+//!   via COM private data, matching `crate::heaps`). Callers zero reused
+//!   ranges before first GPU read (via CPU memset for `SHARED` L0 heaps, or a
+//!   queued copy from a static zero buffer for `DEFAULT` VRAM heaps).
+//! - Allocations choose the fullest heap that fits so sparse heaps drain and
+//!   return their 16 MiB to the driver immediately (keeping at most one empty
+//!   spare while VRAM is under target, and zero spares at or over target).
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::Mutex;
 
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap,
+    D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap, ID3D12Resource,
 };
+use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// The bytes of a heap.
 const HEAP: u64 = 16 << 20;
 /// The largest copy placed: one heap holds 16 of them at least.
-const LARGEST: u64 = 1 << 20;
+pub(crate) const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
-/// What the heaps kept may hold past twice the copies alive.
-const SLACK: u64 = 64 << 20;
 
-/// The bytes of copies placed and alive, and of the heaps that hold them
-/// (with the one placed in now).
+/// The bytes of copies placed and alive, and of the heaps that hold them.
 #[derive(Default)]
 struct Counts {
     live: AtomicU64,
@@ -56,133 +50,212 @@ static COUNTS: Counts = Counts {
     kept: AtomicU64::new(0),
 };
 
-/// A heap's share of `Counts::kept`, given back when the last copy in it
-/// and the heap's turn as the one placed in are over.
-struct Book {
-    counts: &'static Counts,
-}
-
-impl Drop for Book {
-    fn drop(&mut self) {
-        self.counts.kept.fetch_sub(HEAP, Relaxed);
-    }
-}
-
-/// A copy's place: kept with the copy, it counts the copy's bytes as alive
-/// and its heap as kept until the copy is let go.
-pub(crate) struct Placed {
-    book: Arc<Book>,
-    bytes: u64,
-}
-
-impl Drop for Placed {
-    fn drop(&mut self) {
-        self.book.counts.live.fetch_sub(self.bytes, Relaxed);
-    }
-}
-
-/// Where in a heap whose next free offset is `next` a buffer of `size`
-/// bytes goes (the offset, and the next free one after it); `None` if it
-/// does not fit.
-fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
-    let at = next.checked_next_multiple_of(ALIGN)?;
-    let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
-    (end <= HEAP).then_some((at, end))
-}
-
-/// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
-    kept.saturating_add(HEAP)
-        <= live
-            .saturating_add(size)
-            .saturating_mul(2)
-            .saturating_add(SLACK)
-}
-
-/// The heap placed in now, and its next free offset.
-struct Now<H> {
-    heap: H,
-    next: u64,
-    book: Arc<Book>,
-}
-
-/// The heaps copies are placed in, of `H` (a host heap; a stand-in in the
-/// tests).
-struct Slabs<H> {
-    counts: &'static Counts,
-    now: Option<Now<H>>,
-}
-
-/// Adapted from VODKA #1644 (larpcity/larp #6276, VictoryX-dev/Revive #110).
-/// The old heap may call into the driver on final release, even if growth failed.
-struct Placing<H> {
-    placed: Option<(H, u64, Placed)>,
-    gone: Option<H>,
-}
-
-impl<H: Clone> Slabs<H> {
-    #[cfg(test)]
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        self.place_with_gone(size, make).placed
-    }
-
-    /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
-    fn place_with_gone(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
-        let mut out = Placing { placed: None, gone: None };
-        if size == 0 || size > LARGEST {
-            return out;
-        }
-        let bytes = size.next_multiple_of(ALIGN);
-        let counts = self.counts;
-        if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
-        {
-            n.next = end;
-            counts.live.fetch_add(bytes, Relaxed);
-            let placed = Placed {
-                book: n.book.clone(),
-                bytes,
-            };
-            out.placed = Some((n.heap.clone(), at, placed));
-            return out;
-        }
-        // Release the book before checking the budget. The last placed
-        // copy, if any, still keeps its share of the accounting alive.
-        out.gone = self.now.take().map(|n| n.heap);
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
-            return out;
-        }
-        let Some((at, end)) = fit(0, bytes) else { return out };
-        let Some(heap) = make() else { return out };
-        counts.kept.fetch_add(HEAP, Relaxed);
-        let book = Arc::new(Book { counts });
-        counts.live.fetch_add(bytes, Relaxed);
-        let placed = Placed {
-            book: book.clone(),
-            bytes,
-        };
-        self.now = Some(Now {
-            heap: heap.clone(),
-            next: end,
-            book,
-        });
-        out.placed = Some((heap, at, placed));
-        out
-    }
-}
-
-// The two heap types have different budgets and mapping requirements.
-// Do not let system memory occupancy prevent a VRAM allocation or vice
-// versa. A slab never reuses a range, so a partial copy still starts zeroed.
 static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
-static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
-static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
+
+/// Returns `[vram_live, vram_kept, ram_live, ram_kept]` in bytes for memory logs.
+pub(crate) fn stats() -> [u64; 4] {
+    [
+        COUNTS.live.load(Relaxed),
+        COUNTS.kept.load(Relaxed),
+        SHARED_COUNTS.live.load(Relaxed),
+        SHARED_COUNTS.kept.load(Relaxed),
+    ]
+}
+
+struct SlabHeap<H> {
+    heap: H,
+    /// Monotonic high-water offset: `[bump..HEAP)` has never been placed and
+    /// is guaranteed zero-initialized by `CreateHeap`.
+    bump: u64,
+    /// Coalesced freed ranges strictly below `bump` (previously used -> dirty).
+    free: BTreeMap<u64, u64>,
+    /// Total free bytes: `(HEAP - bump) + sum(free.values())`.
+    free_bytes: u64,
+}
+
+impl<H> SlabHeap<H> {
+    fn new(heap: H, first_bytes: u64) -> Self {
+        Self {
+            heap,
+            bump: first_bytes,
+            free: BTreeMap::new(),
+            free_bytes: HEAP - first_bytes,
+        }
+    }
+
+    fn empty(&self) -> bool {
+        self.free_bytes == HEAP
+    }
+
+    fn virgin(&self) -> u64 {
+        HEAP - self.bump
+    }
+
+    /// Returns `(offset, dirty)` if `bytes` fits in this heap.
+    /// Prefers virgin space when available inside this heap to avoid zeroing,
+    /// otherwise takes first-fit from `free` when `allow_reuse` is true.
+    fn find(&self, bytes: u64, allow_reuse: bool) -> Option<(u64, bool)> {
+        if self.virgin() >= bytes {
+            return Some((self.bump, false));
+        }
+        if allow_reuse {
+            if let Some((&at, _)) = self.free.iter().find(|&(_, &n)| n >= bytes) {
+                return Some((at, true));
+            }
+        }
+        None
+    }
+
+    fn take_found(&mut self, at: u64, bytes: u64, dirty: bool) {
+        if dirty {
+            let n = self.free.remove(&at).expect("free range present");
+            debug_assert!(n >= bytes);
+            if n > bytes {
+                self.free.insert(at + bytes, n - bytes);
+            }
+        } else {
+            debug_assert_eq!(at, self.bump);
+            self.bump += bytes;
+        }
+        self.free_bytes -= bytes;
+    }
+
+    fn put_back(&mut self, mut at: u64, mut bytes: u64) {
+        debug_assert!(at + bytes <= self.bump);
+        self.free_bytes += bytes;
+        if let Some((&before, &n)) = self.free.range(..at).next_back()
+            && before + n == at
+        {
+            self.free.remove(&before);
+            at = before;
+            bytes += n;
+        }
+        if let Some(&n) = self.free.get(&(at + bytes)) {
+            self.free.remove(&(at + bytes));
+            bytes += n;
+        }
+        self.free.insert(at, bytes);
+    }
+}
+
+struct Slabs<H> {
+    counts: &'static Counts,
+    heaps: Vec<Option<SlabHeap<H>>>,
+}
+
+impl<H: Clone> Slabs<H> {
+    const fn new(counts: &'static Counts) -> Self {
+        Self { counts, heaps: Vec::new() }
+    }
+
+    /// Finds the fullest heap with room for `bytes` (aligned to `ALIGN`).
+    fn take_existing(&mut self, bytes: u64, allow_reuse: bool) -> Option<(H, usize, u64, bool)> {
+        let best = self
+            .heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let h = slot.as_ref()?;
+                if h.free_bytes < bytes {
+                    return None;
+                }
+                let (at, dirty) = h.find(bytes, allow_reuse)?;
+                Some((h.free_bytes, i, at, dirty))
+            })
+            .min_by_key(|&(free, ..)| free);
+        let (_, idx, at, dirty) = best?;
+        let h = self.heaps[idx].as_mut()?;
+        h.take_found(at, bytes, dirty);
+        self.counts.live.fetch_add(bytes, Relaxed);
+        Some((h.heap.clone(), idx, at, dirty))
+    }
+
+    /// Installs a newly created heap (allocated off-lock) and cuts `[0..bytes)`.
+    fn install(&mut self, heap: H, bytes: u64) -> (H, usize, u64, bool) {
+        let entry = SlabHeap::new(heap.clone(), bytes);
+        let idx = match self.heaps.iter().position(Option::is_none) {
+            Some(i) => {
+                self.heaps[i] = Some(entry);
+                i
+            }
+            None => {
+                self.heaps.push(Some(entry));
+                self.heaps.len() - 1
+            }
+        };
+        self.counts.kept.fetch_add(HEAP, Relaxed);
+        self.counts.live.fetch_add(bytes, Relaxed);
+        (heap, idx, 0, false)
+    }
+
+    /// Returns a range to its heap; if the heap becomes empty and should not be
+    /// retained as a spare, removes and returns it for off-lock destruction.
+    fn put_back(&mut self, idx: usize, at: u64, bytes: u64, keep_spare: bool) -> Option<H> {
+        self.counts.live.fetch_sub(bytes, Relaxed);
+        let h = self.heaps.get_mut(idx)?.as_mut()?;
+        h.put_back(at, bytes);
+        if !h.empty() {
+            return None;
+        }
+        let has_other_empty = self
+            .heaps
+            .iter()
+            .enumerate()
+            .any(|(i, slot)| i != idx && slot.as_ref().is_some_and(SlabHeap::empty));
+        if !keep_spare || has_other_empty {
+            let removed = self.heaps[idx].take()?;
+            self.counts.kept.fetch_sub(HEAP, Relaxed);
+            return Some(removed.heap);
+        }
+        None
+    }
+}
+
+/// Allocates from `slabs`, creating a new heap off-lock (serialized by `growth`)
+/// only when no existing heap can satisfy `size`.
+fn take_from<H: Clone>(
+    slabs: &Mutex<Slabs<H>>,
+    growth: &Mutex<()>,
+    size: u64,
+    enabled: bool,
+    allow_reuse: bool,
+    make: impl FnOnce() -> Option<H>,
+) -> Option<(H, usize, u64, u64, bool)> {
+    if !enabled || size == 0 || size > LARGEST {
+        return None;
+    }
+    let bytes = size.next_multiple_of(ALIGN);
+    if let Some((heap, idx, at, dirty)) = slabs.lock().unwrap_or_else(|e| e.into_inner()).take_existing(bytes, allow_reuse) {
+        return Some((heap, idx, at, bytes, dirty));
+    }
+    let _g = growth.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((heap, idx, at, dirty)) = slabs.lock().unwrap_or_else(|e| e.into_inner()).take_existing(bytes, allow_reuse) {
+        return Some((heap, idx, at, bytes, dirty));
+    }
+    let fresh = make()?;
+    let (heap, idx, at, dirty) = slabs.lock().unwrap_or_else(|e| e.into_inner()).install(fresh, bytes);
+    Some((heap, idx, at, bytes, dirty))
+}
+
+fn return_to<H: Clone>(slabs: &Mutex<Slabs<H>>, idx: usize, at: u64, bytes: u64, keep_spare: bool) {
+    let released = slabs.lock().unwrap_or_else(|e| e.into_inner()).put_back(idx, at, bytes, keep_spare);
+    // Drop the driver heap strictly outside the slabs mutex.
+    drop(released);
+}
+
+static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&COUNTS));
+static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&SHARED_COUNTS));
+static GROWTH: [Mutex<()>; 2] = [const { Mutex::new(()) }; 2];
+
+fn keep_spare(shared: bool) -> bool {
+    if shared {
+        return true;
+    }
+    !crate::cardmem::figures().is_some_and(|f| f.budget != 0 && f.used >= f.target())
+}
 
 /// Owned-copy slab placement defaults on (VGLALALA, vodka#1634).
 fn enabled() -> bool {
@@ -190,44 +263,161 @@ fn enabled() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_COPY_SLAB", "owned-copy slab heaps")
 }
 
-/// A fresh range for an owned copy, or None to commit on its own.
-pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    place_owned(&SLABS, size, enabled(), || make(false))
+/// A reserved range in a slab heap, returned to the pool on drop unless
+/// transferred onto a placed `ID3D12Resource` via [`attach`].
+pub(crate) struct Reservation {
+    heap: Option<ID3D12Heap>,
+    shared: bool,
+    idx: usize,
+    at: u64,
+    bytes: u64,
+    armed: bool,
 }
 
-fn place_owned<H: Clone>(
-    slabs: &Mutex<Slabs<H>>,
-    size: u64,
-    enabled: bool,
-    make: impl FnOnce() -> Option<H>,
-) -> Option<(H, u64, Placed)> {
-    if !enabled {
-        return None;
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if self.armed {
+            let slabs = if self.shared { &SHARED } else { &SLABS };
+            return_to(slabs, self.idx, self.at, self.bytes, keep_spare(self.shared));
+        }
+        // Drop the heap reference strictly after unlocking the pool.
+        let _ = self.heap.take();
     }
-    let out = slabs.lock().unwrap_or_else(|e| e.into_inner()).place_with_gone(size, make);
-    drop(out.gone);
-    out.placed
 }
 
-/// Adapted from larpcity/larp#5400. Retain the heap on the resource
-/// itself before publishing it, including when it is a staging buffer
-/// whose lifetime can extend past the shadow's.
-pub(crate) fn shadow_buffer(size: u64, shared: bool) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Placed)> {
+/// Private-data COM object attached to a placed `ID3D12Resource`. Holds a
+/// reference to the backing `ID3D12Heap` and returns the range to `SLABS` /
+/// `SHARED` only when D3D12 destroys the resource (after all GPU work finishes).
+#[repr(C)]
+struct SlabPiece {
+    methods: &'static Methods,
+    refs: AtomicU32,
+    heap: Option<ID3D12Heap>,
+    shared: bool,
+    idx: usize,
+    at: u64,
+    bytes: u64,
+}
+
+#[repr(C)]
+struct Methods {
+    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+static METHODS: Methods = Methods {
+    query_interface: SlabPiece::query_interface,
+    add_ref: SlabPiece::add_ref,
+    release: SlabPiece::release,
+};
+
+const SLAB_KEY: GUID = GUID::from_u128(0x6d3b_7c2e_4f11_48a5_9c0e_2d7a_81b4_0f53);
+
+impl SlabPiece {
+    unsafe extern "system" fn query_interface(
+        this: *mut c_void,
+        iid: *const GUID,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        if out.is_null() {
+            return windows::Win32::Foundation::E_POINTER;
+        }
+        // SAFETY: `iid` is a valid GUID pointer from COM callers; `out` is checked non-null.
+        if !iid.is_null() && unsafe { *iid } == IUnknown::IID {
+            unsafe {
+                Self::add_ref(this);
+                *out = this;
+            }
+            windows::Win32::Foundation::S_OK
+        } else {
+            // SAFETY: `out` is checked non-null.
+            unsafe { *out = std::ptr::null_mut() };
+            windows::Win32::Foundation::E_NOINTERFACE
+        }
+    }
+
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        // SAFETY: `this` is a live `SlabPiece`.
+        unsafe { &*this.cast::<SlabPiece>() }.refs.fetch_add(1, Relaxed) + 1
+    }
+
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        // SAFETY: `this` is a live `SlabPiece`.
+        let left = unsafe { &*this.cast::<SlabPiece>() }
+            .refs
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            - 1;
+        if left == 0 {
+            // SAFETY: last reference; allocated via `Box::into_raw` in `attach`.
+            let mut piece = unsafe { Box::from_raw(this.cast::<SlabPiece>()) };
+            let slabs = if piece.shared { &SHARED } else { &SLABS };
+            return_to(slabs, piece.idx, piece.at, piece.bytes, keep_spare(piece.shared));
+            // Drop heap reference strictly off-lock.
+            let _ = piece.heap.take();
+        }
+        left
+    }
+}
+
+/// Transfers a [`Reservation`] onto `buffer` so its range is held until D3D12
+/// destroys `buffer` and the backing `ID3D12Heap` stays alive at least as long.
+pub(crate) fn attach(buffer: &ID3D12Resource, mut res: Reservation) -> bool {
+    let Some(heap) = res.heap.take() else { return false };
+    res.armed = false;
+    let piece = Box::into_raw(Box::new(SlabPiece {
+        methods: &METHODS,
+        refs: AtomicU32::new(1),
+        heap: Some(heap),
+        shared: res.shared,
+        idx: res.idx,
+        at: res.at,
+        bytes: res.bytes,
+    }));
+    // SAFETY: `SlabPiece` is `#[repr(C)]` with its `IUnknown` vtable pointer first.
+    let unknown = unsafe { IUnknown::from_raw(piece.cast()) };
+    // SAFETY: `buffer` is a live D3D12 resource; it retains `unknown` until destruction.
+    if unsafe { buffer.SetPrivateDataInterface(&SLAB_KEY, &unknown) }.is_err() {
+        // Keep the range permanently reserved rather than risking aliasing a live buffer.
+        std::mem::forget(unknown);
+        return false;
+    }
+    true
+}
+
+/// A range for an owned copy in VRAM (`(heap, offset, reservation, dirty)`),
+/// or `None` to commit on its own. When `dirty` is true, the caller must zero
+/// the range before first GPU read.
+pub(crate) fn place(size: u64, allow_reuse: bool) -> Option<(ID3D12Heap, u64, Reservation, bool)> {
+    let (heap, idx, at, bytes, dirty) =
+        take_from(&SLABS, &GROWTH[0], size, enabled(), allow_reuse, || make(false))?;
+    let res = Reservation { heap: Some(heap.clone()), shared: false, idx, at, bytes, armed: true };
+    Some((heap, at, res, dirty))
+}
+
+/// Places a small UAV buffer in the VRAM (`shared == false`) or L0 system-RAM
+/// (`shared == true`) slab pool. Returns `(buffer, dirty)`.
+pub(crate) fn shadow_buffer(
+    size: u64,
+    shared: bool,
+    allow_reuse: bool,
+) -> Option<(ID3D12Resource, bool)> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if size == 0 || size > LARGEST || !crate::perf_flags::env_bool(&ON, "LARP_SHADOW_SLABS", "pool small shadow buffers") {
         return None;
     }
-    let (heap, offset, placed) = if shared {
-        place_owned(&SHARED, size, true, || make(true))?
+    let (heap, idx, at, bytes, dirty) = if shared {
+        take_from(&SHARED, &GROWTH[1], size, true, allow_reuse, || make(true))?
     } else {
-        place(size)?
+        take_from(&SLABS, &GROWTH[0], size, enabled(), allow_reuse, || make(false))?
     };
-    let buffer = crate::host::host()?.uav_buffer_from(&heap, offset, size)?;
-    if !crate::poolheap::hold(&buffer, &heap) {
+    let res = Reservation { heap: Some(heap.clone()), shared, idx, at, bytes, armed: true };
+    let buffer = crate::host::host()?.uav_buffer_from(&heap, at, size)?;
+    if !attach(&buffer, res) {
         return None;
     }
     crate::host::note_buffer(if shared { "shared" } else { "unordered access" }, &buffer, size);
-    Some((buffer, placed))
+    Some((buffer, dirty))
 }
 
 fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
@@ -279,15 +469,14 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Weak};
 
     fn counts() -> &'static Counts {
         Box::leak(Box::default())
     }
 
     #[test]
-    fn replaced_heap_releases_after_unlock_even_when_growth_fails() {
-        use std::sync::Weak;
-
+    fn empty_heap_releases_after_unlock_and_respects_spare_policy() {
         struct Probe(Weak<Mutex<Slabs<Arc<Probe>>>>, Arc<AtomicU64>);
         impl Drop for Probe {
             fn drop(&mut self) {
@@ -298,52 +487,101 @@ mod tests {
             }
         }
 
-        for grow in [true, false] {
+        for keep in [true, false] {
             let c = counts();
-            let slabs = Arc::new(Mutex::new(Slabs { counts: c, now: None }));
+            let slabs = Arc::new(Mutex::new(Slabs::new(c)));
+            let growth = Mutex::new(());
             let released = Arc::new(AtomicU64::new(0));
             let make = || Arc::new(Probe(Arc::downgrade(&slabs), released.clone()));
-            drop(place_owned(&slabs, ALIGN, true, || Some(make())).unwrap());
-            slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
-            let next = place_owned(&slabs, ALIGN, true, || grow.then(make));
-            assert_eq!(released.load(Relaxed), 1);
-            assert_eq!(next.is_some(), grow);
-            assert_eq!(slabs.lock().unwrap().now.is_some(), grow);
-            assert_eq!(c.kept.load(Relaxed), if grow { HEAP } else { 0 });
-            assert_eq!(c.live.load(Relaxed), if grow { ALIGN } else { 0 });
+            let (h, idx, at, bytes, dirty) = take_from(&slabs, &growth, ALIGN, true, true, || Some(make())).unwrap();
+            assert!(!dirty);
+            drop(h);
+            return_to(&slabs, idx, at, bytes, keep);
+            assert_eq!(released.load(Relaxed), u64::from(!keep));
+            assert_eq!(c.kept.load(Relaxed), if keep { HEAP } else { 0 });
+            assert_eq!(c.live.load(Relaxed), 0);
         }
     }
 
     #[test]
-    fn failed_growth_preserves_outstanding_placements_and_allows_retry() {
+    fn reused_ranges_coalesce_and_mark_dirty_while_virgin_ranges_stay_clean() {
         let c = counts();
-        let slabs = Mutex::new(Slabs { counts: c, now: None });
-        let old = place_owned(&slabs, ALIGN, true, || Some(1)).unwrap();
-        slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
-        assert!(place_owned(&slabs, ALIGN, true, || None).is_none());
-        assert_eq!((c.kept.load(Relaxed), c.live.load(Relaxed)), (HEAP, ALIGN));
-        let new = place_owned(&slabs, ALIGN, true, || Some(2)).unwrap();
-        assert_eq!((new.0, new.1), (2, 0));
-        assert_eq!(c.kept.load(Relaxed), 2 * HEAP);
-        drop(old);
-        assert_eq!((c.kept.load(Relaxed), c.live.load(Relaxed)), (HEAP, ALIGN));
+        let slabs = Mutex::new(Slabs::new(c));
+        let growth = Mutex::new(());
+        // Fill a single heap with 16 * 1 MiB blocks (virgin -> dirty == false).
+        let mut holds = Vec::new();
+        for i in 0..16u64 {
+            let (h, idx, at, bytes, dirty) =
+                take_from(&slabs, &growth, LARGEST, true, true, || Some(1u32)).unwrap();
+            assert_eq!((h, idx, at, bytes, dirty), (1, 0, i * LARGEST, LARGEST, false));
+            holds.push((idx, at, bytes));
+        }
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (HEAP, HEAP));
+        // Free two adjacent 1 MiB blocks (blocks 4 and 5) -> coalesce to 2 MiB.
+        return_to(&slabs, holds[4].0, holds[4].1, holds[4].2, true);
+        return_to(&slabs, holds[5].0, holds[5].1, holds[5].2, true);
+        // With allow_reuse=false, must allocate a second heap (virgin, dirty=false).
+        let (h2, idx2, at2, bytes2, dirty2) =
+            take_from(&slabs, &growth, LARGEST, true, false, || Some(2u32)).unwrap();
+        assert_eq!((h2, idx2, at2, bytes2, dirty2), (2, 1, 0, LARGEST, false));
+        // With allow_reuse=true, prefers fullest heap (heap 0 has 2 MiB free < heap 1's 15 MiB)
+        // and reuses offset 4 MiB with dirty=true!
+        let (h3, idx3, at3, bytes3, dirty3) =
+            take_from(&slabs, &growth, LARGEST, true, true, || unreachable!()).unwrap();
+        assert_eq!((h3, idx3, at3, bytes3, dirty3), (1, 0, 4 * LARGEST, LARGEST, true));
+        let (_, _, at4, _, dirty4) =
+            take_from(&slabs, &growth, LARGEST, true, true, || unreachable!()).unwrap();
+        assert_eq!((at4, dirty4), (5 * LARGEST, true));
     }
 
     #[test]
-    fn disabled_copy_slabs_fall_back_without_allocating_or_consuming_a_range() {
+    fn pinned_survivors_do_not_leak_heaps_under_streaming_churn() {
         let c = counts();
-        let slabs = Mutex::new(Slabs { counts: c, now: None });
-        assert!(place_owned(&slabs, ALIGN, false, || unreachable!()).is_none());
-        assert!(place_owned(&slabs, ALIGN, true, || None).is_none());
-        let a = place_owned(&slabs, ALIGN, true, || Some(1u32)).unwrap();
-        assert!(place_owned(&slabs, ALIGN, false, || unreachable!()).is_none());
-        let b = place_owned(&slabs, ALIGN, true, || unreachable!()).unwrap();
-        assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
-        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (2 * ALIGN, HEAP));
+        let slabs = Mutex::new(Slabs::new(c));
+        let growth = Mutex::new(());
+        let mut alive: BTreeMap<u32, Vec<(usize, u64, u64)>> = BTreeMap::new();
+        let mut forever = Vec::new();
+        let mut next_heap = 1u32;
+        for n in 0..50_000u32 {
+            if let Some(dead) = alive.remove(&n) {
+                for (idx, at, bytes) in dead {
+                    return_to(&slabs, idx, at, bytes, false);
+                }
+            }
+            let (_, idx, at, bytes, _) = take_from(&slabs, &growth, ALIGN, true, true, || {
+                let id = next_heap;
+                next_heap += 1;
+                Some(id)
+            })
+            .unwrap();
+            if n % 200 == 0 {
+                // Persistent buffer mixed into streaming churn.
+                forever.push((idx, at, bytes));
+            } else {
+                alive.entry(n + 250).or_default().push((idx, at, bytes));
+            }
+        }
+        // ~250 persistent + ~250 short-lived = ~500 * 64 KiB = ~32 MiB live.
+        // Without reuse this leaked hundreds of MiB; with reuse it fits in <= 3 heaps (48 MiB).
+        let live = c.live.load(Relaxed);
+        let kept = c.kept.load(Relaxed);
+        assert!(kept <= live + 2 * HEAP, "live={live} kept={kept}");
     }
 
     #[test]
-    fn shared_placements_match_the_committed_buffer_mapping_and_have_their_own_budget() {
+    fn disabled_and_oversized_requests_fall_back_cleanly() {
+        let c = counts();
+        let slabs = Mutex::new(Slabs::new(c));
+        let growth = Mutex::new(());
+        assert!(take_from(&slabs, &growth, ALIGN, false, true, || unreachable!()).is_none());
+        assert!(take_from(&slabs, &growth, 0, true, true, || unreachable!()).is_none());
+        assert!(take_from(&slabs, &growth, LARGEST + 1, true, true, || unreachable!()).is_none());
+        assert!(take_from(&slabs, &growth, ALIGN, true, true, || None::<u32>).is_none());
+        assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed)), (0, 0));
+    }
+
+    #[test]
+    fn shared_properties_match_write_back_l0_and_have_separate_counts() {
         use windows::Win32::Graphics::Direct3D12::*;
         let shared = properties(true);
         assert_eq!(shared.Type, D3D12_HEAP_TYPE_CUSTOM);
@@ -351,121 +589,7 @@ mod tests {
         assert_eq!(shared.MemoryPoolPreference, D3D12_MEMORY_POOL_L0);
         assert_eq!(properties(false).Type, D3D12_HEAP_TYPE_DEFAULT);
         assert!(!std::ptr::eq(&COUNTS, &SHARED_COUNTS));
-        assert!(shadow_buffer(0, true).is_none());
-        assert!(shadow_buffer(LARGEST + 1, false).is_none());
-    }
-
-    #[test]
-    fn copies_are_placed_one_after_another_on_64_kib() {
-        assert_eq!(fit(0, 1), Some((0, ALIGN)));
-        assert_eq!(fit(ALIGN, 3 * ALIGN), Some((ALIGN, 4 * ALIGN)));
-        assert_eq!(fit(ALIGN + 1, ALIGN), Some((2 * ALIGN, 3 * ALIGN)));
-    }
-
-    #[test]
-    fn a_copy_that_does_not_fit_asks_for_a_new_heap() {
-        assert_eq!(fit(HEAP - ALIGN, ALIGN), Some((HEAP - ALIGN, HEAP)));
-        assert_eq!(fit(HEAP - ALIGN, ALIGN + 1), None);
-        assert_eq!(fit(HEAP, 1), None);
-        assert_eq!(fit(u64::MAX - 1, ALIGN), None);
-    }
-
-    #[test]
-    fn the_largest_copy_fits_a_fresh_heap_many_times() {
-        const { assert!(LARGEST <= HEAP / 16) };
-        assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
-    }
-
-    #[test]
-    fn copies_and_heaps_are_counted_until_let_go() {
-        let c = counts();
-        let mut slabs = Slabs::<u32> {
-            counts: c,
-            now: None,
-        };
-        let a = slabs.place(1, || Some(1)).unwrap();
-        let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
-        assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
-        assert_eq!(
-            (c.live.load(Relaxed), c.kept.load(Relaxed)),
-            (3 * ALIGN, HEAP)
-        );
-        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
-        drop((a, b));
-        assert_eq!(c.live.load(Relaxed), 0);
-        // The heap placed in now is still kept.
-        assert_eq!(c.kept.load(Relaxed), HEAP);
-        slabs.now = None;
-        assert_eq!(c.kept.load(Relaxed), 0);
-    }
-
-    /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
-    /// later (never for `None`), and checks after each that the heaps kept
-    /// stay within twice the most copies alive so far, the slack and the
-    /// heap being filled. Returns the copies placed, those left to commit,
-    /// and the bytes of copies alive and of heaps kept at the end.
-    fn churn(life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
-        let c = counts();
-        let mut slabs = Slabs::<u32> {
-            counts: c,
-            now: None,
-        };
-        let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
-        let mut forever = Vec::new();
-        let (mut placed, mut committed, mut most) = (0, 0, 0);
-        for n in 0..200_000u32 {
-            alive.remove(&n);
-            match slabs.place(ALIGN, || Some(n)) {
-                Some((_, _, p)) => {
-                    placed += 1;
-                    match life(n) {
-                        Some(l) => alive.entry(n + l.max(1)).or_default().push(p),
-                        None => forever.push(p),
-                    }
-                }
-                None => committed += 1,
-            }
-            let (live, kept) = (c.live.load(Relaxed), c.kept.load(Relaxed));
-            most = most.max(live);
-            assert!(
-                kept <= 2 * most + SLACK + HEAP,
-                "kept {kept} most alive {most} at {n}"
-            );
-        }
-        (
-            placed,
-            committed,
-            c.live.load(Relaxed),
-            c.kept.load(Relaxed),
-        )
-    }
-
-    /// Copies let go after a few hundred others, as a frame's are: all are
-    /// placed.
-    #[test]
-    fn short_lived_copies_are_all_placed() {
-        let (placed, committed, _, kept) = churn(|n| Some(200 + n % 300));
-        assert_eq!((placed, committed), (200_000, 0));
-        // The copies of about two heaps alive at the end.
-        assert!(kept <= 3 * HEAP, "kept {kept}");
-    }
-
-    /// Lifetimes from one copy to about 100,000, spread: the heaps kept stay
-    /// within the bound, and every copy is placed or committed.
-    #[test]
-    fn staggered_lifetimes_stay_within_the_bound() {
-        let (placed, committed, _, _) = churn(|n| Some(n.wrapping_mul(2_654_435_761) % 100_000));
-        assert_eq!(placed + committed, 200_000);
-    }
-
-    /// One copy in seven kept for good pins every heap: past the bound the
-    /// rest are committed on their own, and the heaps kept stay within it.
-    #[test]
-    fn copies_kept_for_good_fall_back_to_their_own_buffers() {
-        let (placed, committed, _, _) = churn(|n| (n % 7 != 0).then_some(300));
-        assert!(
-            placed > 0 && committed > 0,
-            "placed {placed} committed {committed}"
-        );
+        assert!(shadow_buffer(0, true, true).is_none());
+        assert!(shadow_buffer(LARGEST + 1, false, true).is_none());
     }
 }

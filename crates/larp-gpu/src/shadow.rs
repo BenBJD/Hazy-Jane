@@ -167,8 +167,9 @@ pub(crate) struct Shadow {
     /// write-combined heap's buffers), and at which generation
     /// (`crate::finals`).
     held: crate::finals::Held,
-    /// Its place in a heap shared with other copies (`crate::ownedslab`).
-    slab: Option<crate::ownedslab::Placed>,
+    /// True when placed in a reused (`crate::ownedslab`) VRAM range that must
+    /// be zeroed ahead of its first GPU use via `OWNED_SENDS`.
+    slab_dirty: bool,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -2430,7 +2431,7 @@ impl Shadow {
             object_direct: None,
             readback: None,
             held: Default::default(),
-            slab: None,
+            slab_dirty: false,
             place: crate::cardmem::placeline::Mark::new(),
         }
     }
@@ -2486,15 +2487,17 @@ impl Shadow {
             }
             buffer
         });
-        // Else placed with other copies (`crate::ownedslab`), zeroed as a
-        // committed buffer is.
-        let mut slab = None;
+        // Else placed with other copies (`crate::ownedslab`), zeroed via a
+        // queued copy if reusing a previously freed range.
+        let mut slab_dirty = false;
         let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-            slab = Some(placed);
+            let (heap, offset, res, dirty) =
+                crate::ownedslab::place(size, zero_upload_buffer().is_some())?;
+            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset)))?;
+            if !crate::ownedslab::attach(&buffer, res) {
+                return None;
+            }
+            slab_dirty = dirty;
             Some(buffer)
         });
         let buffer = match pooled {
@@ -2508,7 +2511,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
-        shadow.slab = slab;
+        shadow.slab_dirty = slab_dirty;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -2690,20 +2693,50 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
+        let on_card = crate::cardmem::may_place(size);
         // `LARP_OBJECT_DIRECT=1` (opt-in, default off): in card memory the CPU
         // maps, written in place at first use and closes ([`objdirect`]); else, or where it
         // cannot be made, as before.
-        let direct = if crate::bufobj::direct_wanted() {
+        let direct = if on_card && crate::bufobj::direct_wanted() {
             host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true).filter(|(_, map)| !map.is_null())
         } else {
             None
         };
-        let (buffer, object_direct, slab) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
-            None => match crate::ownedslab::shadow_buffer(size, false) {
-                Some((buffer, placed)) => (buffer, None, Some(placed)),
-                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
+        let (buffer, object_direct, slab_dirty) = match direct {
+            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), false),
+            None if on_card => match crate::ownedslab::shadow_buffer(size, false, zero_upload_buffer().is_some()) {
+                Some((buffer, dirty)) => (buffer, None, dirty),
+                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, false),
             },
+            // VRAM past placement cap: keep CPU-uploaded read-only buffer objects in
+            // L0 system RAM (Class::Placeable) instead of pushing VRAM over budget.
+            None => {
+                let placed = crate::ownedslab::shadow_buffer(size, true, true).and_then(|(buffer, dirty)| {
+                    if dirty {
+                        let mut data = std::ptr::null_mut();
+                        // SAFETY: fresh L0 WRITE_BACK resource; zero reused range on CPU then unmap.
+                        unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+                        if data.is_null() {
+                            return None;
+                        }
+                        unsafe {
+                            std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize);
+                            buffer.Unmap(0, None);
+                        }
+                    }
+                    Some(buffer)
+                });
+                let buffer = match placed {
+                    Some(buffer) => buffer,
+                    None => {
+                        let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+                        // SAFETY: committed shared buffer mapped by `shared_buffer`; unmap since `shadow.data` is null.
+                        unsafe { buffer.Unmap(0, None) };
+                        buffer
+                    }
+                };
+                (buffer, None, false)
+            }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2713,7 +2746,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.uploaded = Some(object);
         shadow.object_direct = object_direct;
-        shadow.slab = slab;
+        shadow.slab_dirty = slab_dirty;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -4541,15 +4574,98 @@ pub(crate) struct OwnedSend {
     pub(crate) offset: u64,
     pub(crate) len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
-    /// a buffer of its own, which the caller retires once it is on the queue.
+    /// a buffer of its own or a static source buffer.
     arena: Option<usize>,
+    /// True for a process-lifetime static source buffer (never retired).
+    static_src: bool,
 }
 
 impl OwnedSend {
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
-        self.arena.is_none()
+        self.arena.is_none() && !self.static_src
     }
+}
+
+/// Process-lifetime 1 MiB zeroed `UPLOAD` buffer (`GENERIC_READ`, 0 bytes of VRAM,
+/// safe for concurrent read-only copy on both copy and graphics queues with no
+/// state transitions) used to zero reused `ownedslab` VRAM ranges.
+fn zero_upload_buffer() -> Option<ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+    };
+    static ZERO: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
+    ZERO.get_or_init(|| {
+        let host = host()?;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: crate::ownedslab::LARGEST,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain committed UPLOAD buffer creation on live device.
+        unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut buffer,
+            )
+        }
+        .ok()?;
+        let buffer = buffer?;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: map entire UPLOAD buffer, zero once, then unmap.
+        unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
+        if data.is_null() {
+            return None;
+        }
+        unsafe {
+            std::ptr::write_bytes(data.cast::<u8>(), 0, crate::ownedslab::LARGEST as usize);
+            buffer.Unmap(0, None);
+        }
+        crate::hostmem::committed(crate::hostmem::Pool::Upload, &heap, &buffer);
+        crate::host::name(&buffer, || "ownedslab static zero buffer".to_owned());
+        Some(buffer)
+    })
+    .clone()
+}
+
+fn push_owned_zero(sends: &mut Sends, shadow: &Arc<Shadow>) {
+    let size = shadow.len.next_multiple_of(1 << 16);
+    debug_assert!(size <= crate::ownedslab::LARGEST);
+    if let Some(upload) = zero_upload_buffer() {
+        sends.sends.push(OwnedSend {
+            copy: shadow.clone(),
+            upload,
+            offset: 0,
+            len: size,
+            arena: None,
+            static_src: true,
+        });
+        OWNED_WAITING.store(true, Ordering::Release);
+    }
+}
+
+/// `[owned_live, uploaded_live, card_bytes, mapped]` in bytes for `LARP_MEM_LOG=1`.
+pub(crate) fn copies_breakdown() -> [u64; 4] {
+    [
+        OWNED_LIVE[1].load(Ordering::Relaxed),
+        UPLOADED_LIVE[1].load(Ordering::Relaxed),
+        CARD_BYTES[0].load(Ordering::Relaxed) + CARD_BYTES[1].load(Ordering::Relaxed),
+        MAPPED[0].load(Ordering::Relaxed),
+    ]
 }
 
 /// The uploads waiting, and the upload memory they are cut from.
@@ -4746,7 +4862,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena, static_src: false });
     objdirect::queued(shadow);
     OWNED_WAITING.store(true, Ordering::Release);
 }
@@ -5540,15 +5656,30 @@ fn lookup(address: u64, len: u64, end: u64) -> Result<Option<Arc<Shadow>>, Uploa
             if first && copy.uploaded.is_none() {
                 entry.upload = false;
             }
+            let zero_sends = if copy.slab_dirty && sends.is_none() {
+                let g = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+                OWNED_WAITING.store(true, Ordering::Release);
+                Some(g)
+            } else {
+                None
+            };
             let old = if stale { entry.shadow.take() } else { None };
             if old.is_some() {
                 crate::descriptor::stage::changed(key.0, entry.end);
             }
             entry.shadow = Some(copy.clone());
             drop(map);
-            match (direct, sends) {
-                (Some(write), _) => write.finish(),
-                (_, Some((sends, piece))) => owned_upload_held(sends, piece, copy, Upload::First),
+            match (direct, sends, zero_sends) {
+                (Some(write), _, _) => write.finish(),
+                (_, Some((mut sends, piece)), _) => {
+                    if copy.slab_dirty {
+                        push_owned_zero(&mut sends, copy);
+                    }
+                    owned_upload_held(sends, piece, copy, Upload::First);
+                }
+                (_, None, Some(mut sends)) => {
+                    push_owned_zero(&mut sends, copy);
+                }
                 _ => {}
             }
             if let Some(old) = old {
@@ -5667,17 +5798,19 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
     let host = host()?;
     let mut spilled = false;
-    let mut slab = None;
     let make_host = || {
-        let placed = crate::ownedslab::shadow_buffer(size, true).and_then(|(buffer, place)| {
+        let placed = crate::ownedslab::shadow_buffer(size, true, true).and_then(|(buffer, dirty)| {
             let mut data = std::ptr::null_mut();
             // SAFETY: a fresh resource placed in the CPU-visible WRITE_BACK
-            // pool. A failed mapping drops the resource and its slab charge.
+            // pool. A failed mapping drops the resource and returns its range.
             unsafe { buffer.Map(0, None, Some(&mut data)) }.ok()?;
             if data.is_null() {
                 return None;
             }
-            slab = Some(place);
+            if dirty {
+                // SAFETY: `data` maps the full `size` bytes of this L0 buffer.
+                unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size as usize) };
+            }
             Some((buffer, data.cast::<u8>()))
         });
         placed.or_else(|| host.shared_buffer(crate::hostmem::Pool::Copies, size))
@@ -5721,7 +5854,6 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
-    shadow.slab = slab;
     shadow.card = card;
     if spilled {
         shadow.place.spilled();
@@ -5999,7 +6131,12 @@ fn make_window(
     // buffer and texture objects only).
     if crate::regions::owned(start as usize, len as usize) {
         crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
-        return Shadow::owned_copy(start, len, true).map(Arc::new);
+        let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
+        if shadow.slab_dirty {
+            let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            push_owned_zero(&mut sends, &shadow);
+        }
+        return Some(shadow);
     }
     // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
     // its bytes there title memory's (counted, and said).
