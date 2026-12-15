@@ -161,7 +161,13 @@ fn prepare(caller: Caller) {
                 _ => Refusal::Driver,
             });
         };
-        Ok(Attempt::Placed(source.moved(texture, bytes), count, bytes))
+        let moved = source.moved(texture, bytes);
+        if crate::texevents::view_age() {
+            for words in source.viewed_words() {
+                crate::descriptor::host::preview(&moved, &words, crate::texevents::Maker::Thread);
+            }
+        }
+        Ok(Attempt::Placed(moved, count, bytes))
     });
     drop(history);
     #[cfg(feature = "replay")]

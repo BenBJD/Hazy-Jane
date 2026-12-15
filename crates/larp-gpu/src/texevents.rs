@@ -552,6 +552,12 @@ impl<T> Early<T> {
             _ => None,
         }
     }
+
+    /// Whether a background worker is currently holding the creation lock
+    /// (e.g. inside `D3D12MA::CreateResource` / `vkAllocateMemory`).
+    pub(crate) fn is_busy(&self) -> bool {
+        self.0.try_lock().is_err()
+    }
 }
 
 /// What [`Hosted::make_early`] did.
@@ -621,6 +627,10 @@ impl EarlyTrack {
 
     pub(crate) fn dealt_with(&self) {
         let _ = self.0.compare_exchange(EARLY_GIVEN, EARLY_DONE, Relaxed, Relaxed);
+    }
+
+    pub(crate) fn is_given(&self) -> bool {
+        self.0.load(Relaxed) == EARLY_GIVEN
     }
 
     pub(crate) fn drained(&self, undrained: &Undrained) {
@@ -770,6 +780,17 @@ impl Hosted {
         self.heap.load(Relaxed)
     }
 
+    /// Distinct host view words already created on this texture (used by
+    /// off-thread mip relocation to pre-create matching SRVs before drain).
+    pub(crate) fn viewed_words(&self) -> Vec<[u32; 10]> {
+        self.viewed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|&(words, note)| matches!(note, ViewNote::Made(_)).then_some(words))
+            .collect()
+    }
+
     /// Its first drain's copy is behind every list: what is in it now is
     /// on the card for any copy out of it.
     /// (LarpCity PR #5691: heap compaction.)
@@ -842,6 +863,13 @@ impl Hosted {
 
     pub(crate) fn early_dealt_with(&self) {
         self.early_state.dealt_with();
+    }
+
+    /// Whether `larp-mips-textures` currently has this texture queued or in
+    /// progress (`D3D12MA::CreateResource`), so calling `texture()` now on
+    /// Thread 1 would block on `Early::close()`.
+    pub(crate) fn early_busy(&self) -> bool {
+        self.made.get().is_none() && !self.unmade() && (self.early_state.is_given() || self.early.is_busy())
     }
 
     fn early_drained(&self) {
@@ -3003,21 +3031,57 @@ fn same_texture(old_key: &[u32; 14], old: &[u32; 10], new_key: &[u32; 14], new: 
 }
 
 /// The held slots whose texture's copy now runs before every list that can
-/// read them, or whose texture left the registry, marked due: the drain
-/// makes each again (`Host::texture_send`, at every submission), and
-/// [`hold`] decides it from its record.
+/// read them, or whose texture left the registry, marked due: each ready
+/// slot is returned once (`!h.due`) so an asynchronous flip worker never
+/// receives duplicate dispatches while a batch is in flight.
 pub(crate) fn due() -> Vec<u64> {
     let mut due = Vec::new();
     if HOLDING.load(Relaxed) > 0 {
         let mut held = held();
-        due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()).map(
-            |(&handle, h)| {
-                h.due = true;
-                handle
-            },
-        ));
+        due.extend(
+            held.iter_mut()
+                .filter(|(_, h)| !h.due && (h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()))
+                .map(|(&handle, h)| {
+                    h.due = true;
+                    handle
+                }),
+        );
     }
     due
+}
+
+/// Distinct host view words for title slots currently showing mip `handle`,
+/// adjusted to `shape`'s mip base and level count (matching [`find_entry`]).
+/// Used by background mip workers (`larp-mips-textures`) to pre-create SRVs
+/// off Thread 1 so `vkCreateImageView` runs ahead of `Host::mips_send`.
+pub(crate) fn preview_words_for_handle(handle: u64, shape: &Shape) -> Vec<[u32; 10]> {
+    if !view_age() {
+        return Vec::new();
+    }
+    let raw: Vec<[u32; 10]> = with_registry(|r| {
+        let Some(slots) = r.by_address.get(&handle) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(slots.len().min(4));
+        for &(slot, _) in slots {
+            if let Some(shown) = r.by_handle.get(&slot)
+                && !out.contains(&shown.view)
+            {
+                out.push(shown.view);
+            }
+        }
+        out
+    });
+    let mut out = Vec::with_capacity(raw.len());
+    for mut words in raw {
+        if shape.held > 0 && !from_level(&mut words, shape.base, shape.held, shape.levels) {
+            continue;
+        }
+        if !out.contains(&words) {
+            out.push(words);
+        }
+    }
+    out
 }
 
 /// Slots that show a texture whose memory the title released: the
@@ -6611,5 +6675,52 @@ mod arena_tests {
         assert!(!ahead(Some(ARENA), SPARES, false), "spares full");
         assert!(!ahead(Some(ARENA), 0, true), "one is being made");
         assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
+    }
+}
+
+#[cfg(test)]
+mod due_dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn due_returns_each_ready_hold_once_until_cleared_or_renewed() {
+        let _guard = held();
+        drop(_guard);
+        let handle = 0xDEAD_BEEF_0001u64;
+        let hosted = Hosted::for_compaction_test(0);
+        hosted.left.store(true, Relaxed);
+        {
+            let mut h = held();
+            h.insert(
+                handle,
+                Held {
+                    key: 1,
+                    hosted: hosted.clone(),
+                    started: 0,
+                    frame: 0,
+                    due: false,
+                    nothing: false,
+                },
+            );
+            HOLDING.fetch_add(1, Relaxed);
+        }
+        let first = due();
+        assert!(first.contains(&handle), "first due() must dispatch ready handle");
+        let second = due();
+        assert!(!second.contains(&handle), "in-flight due handle must not be re-dispatched");
+        // Renewing a hold clears `due`, allowing the next ready check to dispatch again.
+        {
+            let mut h = held();
+            if let Some(entry) = h.get_mut(&handle) {
+                entry.due = false;
+            }
+        }
+        let third = due();
+        assert!(third.contains(&handle), "renewed hold must dispatch again once ready");
+        // Clean up global state.
+        let mut h = held();
+        if h.remove(&handle).is_some() {
+            HOLDING.fetch_sub(1, Relaxed);
+        }
     }
 }

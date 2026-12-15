@@ -686,15 +686,73 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
-static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+static OPS: Mutex<Vec<(Op, u8)>> = Mutex::new(Vec::new());
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops.into_iter().map(|op| (op, 0)));
+}
+
+fn op_early_busy(op: &Op) -> bool {
+    match op {
+        Op::Upload { into, .. } | Op::GpuUpload { into, .. } => into.early_busy(),
+        Op::Copy { from, into, .. } => from.early_busy() || into.early_busy(),
+        Op::Shows { hosted, .. } => hosted.early_busy(),
+    }
 }
 
 /// What waits for the submission about to start, in order.
+/// Ops whose `Hosted` texture is currently queued or mid-allocation on
+/// `larp-mips-textures` (`early_busy`) are deferred up to `MAX_DEFER`
+/// submissions so Thread 1 never stalls 10–14 ms on `Early::close()` during
+/// heap growth, while preserving exact per-texture and per-handle ordering.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    const MAX_DEFER: u8 = 6;
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    if queued.is_empty() {
+        return Vec::new();
+    }
+    if !queued.iter().any(|(op, defers)| *defers < MAX_DEFER && op_early_busy(op)) {
+        return std::mem::take(&mut *queued).into_iter().map(|(op, _)| op).collect();
+    }
+    let all = std::mem::take(&mut *queued);
+    let mut ready = Vec::with_capacity(all.len());
+    let mut deferred = Vec::new();
+    let mut deferred_hosted = crate::host::FastSet::default();
+    let mut deferred_handles = crate::host::FastSet::default();
+    for (op, defers) in all {
+        let blocked_by_prior = match &op {
+            Op::Upload { into, .. } | Op::GpuUpload { into, .. } => {
+                deferred_hosted.contains(&(Arc::as_ptr(into) as usize))
+            }
+            Op::Copy { from, into, .. } => {
+                deferred_hosted.contains(&(Arc::as_ptr(from) as usize))
+                    || deferred_hosted.contains(&(Arc::as_ptr(into) as usize))
+            }
+            Op::Shows { handle, hosted } => {
+                deferred_handles.contains(handle) || deferred_hosted.contains(&(Arc::as_ptr(hosted) as usize))
+            }
+        };
+        if blocked_by_prior || (defers < MAX_DEFER && op_early_busy(&op)) {
+            match &op {
+                Op::Upload { into, .. } | Op::GpuUpload { into, .. } => {
+                    deferred_hosted.insert(Arc::as_ptr(into) as usize);
+                }
+                Op::Copy { from, into, .. } => {
+                    deferred_hosted.insert(Arc::as_ptr(from) as usize);
+                    deferred_hosted.insert(Arc::as_ptr(into) as usize);
+                }
+                Op::Shows { handle, hosted } => {
+                    deferred_handles.insert(*handle);
+                    deferred_hosted.insert(Arc::as_ptr(hosted) as usize);
+                }
+            }
+            deferred.push((op, defers.saturating_add(1)));
+        } else {
+            ready.push(op);
+        }
+    }
+    *queued = deferred;
+    ready
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -735,7 +793,7 @@ fn record_in(slots: &mut [Slot], handle: u64) -> Result<&mut Record, usize> {
 /// Opens a change of `r` to the levels from `first` on, bringing `new`:
 /// with the store's texture of its name if it has one (no read), else a
 /// texture of its own.
-fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
+fn open_change(store: &mut Store, r: &mut Record, handle: Option<u64>, first: u32, new: (u32, u32)) {
     let shape = crate::texevents::handle_shape(&r.key, first);
     let name = r.range.content.filter(|_| !r.range.cpu_read).map(|c| Name { path: c.path, index: c.index, first });
     let found = match (&shape, name) {
@@ -752,7 +810,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
             // A drop has no reads to overlap. Queue only its mandatory
             // confirmation at issue time so it never needs two queue slots.
             if new.0 < new.1 && let Some(ref hosted) = h {
-                made_ahead(hosted);
+                made_ahead(hosted, handle.zip(shape.as_ref()));
             }
             (h, false, None)
         }
@@ -815,7 +873,7 @@ pub fn hand_out(range: &Range) -> u64 {
     };
     let mips = levels_of(&record);
     with_mips(|m| {
-        open_change(&mut m.store, &mut record, range.first, (range.first, mips.max(range.first)));
+        open_change(&mut m.store, &mut record, None, range.first, (range.first, mips.max(range.first)));
         insert(m, record)
     })
 }
@@ -918,7 +976,7 @@ pub fn set_levels(handle: u64, first: u32) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         add(if first < r.target { GROWN } else { SHRUNK }, 1);
         let new = level_delta(r, first);
-        open_change(&mut m.store, r, first, new);
+        open_change(&mut m.store, r, Some(handle), first, new);
     });
 }
 
@@ -1328,7 +1386,7 @@ pub fn landed(into: Destination, ok: bool) {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
             if d.upload.is_some() || !d.gpu.is_empty() {
-                made_ahead(&hosted);
+                made_ahead(&hosted, Some((handle, &shape)));
             }
             (id, d, shape, new, origin)
         }
@@ -1443,7 +1501,7 @@ fn burst_workers_leave_capacity_for_gameplay_and_the_drain() {
 }
 
 enum TextureJob {
-    Early(Arc<Hosted>),
+    Early(Arc<Hosted>, Option<(u64, Arc<Shape>)>),
     Confirm(Allocation),
     #[cfg(test)]
     Hold(mpsc::Receiver<()>),
@@ -1465,6 +1523,12 @@ impl WorkQueue<TextureJob> {
     }
 }
 
+fn preview_handle_views(handle: u64, shape: &Shape, hosted: &Hosted) {
+    for words in crate::texevents::preview_words_for_handle(handle, shape) {
+        crate::descriptor::host::preview(hosted, &words, crate::texevents::Maker::Thread);
+    }
+}
+
 fn texture_maker() -> Option<&'static WorkQueue<TextureJob>> {
     static MAKER: OnceLock<Option<Workers<TextureJob>>> = OnceLock::new();
     MAKER.get_or_init(|| {
@@ -1479,7 +1543,7 @@ fn texture_maker() -> Option<&'static WorkQueue<TextureJob>> {
             match job {
                 #[cfg(test)]
                 TextureJob::Hold(_) => unreachable!("hold installed by give"),
-                TextureJob::Early(hosted) => make_early(hosted),
+                TextureJob::Early(hosted, preview) => make_early(hosted, preview),
                 TextureJob::Confirm(job) => {
                     // Check the handle generation, change and Hosted identity
                     // before allocation. resume checks again under the write lock.
@@ -1494,18 +1558,19 @@ fn texture_maker() -> Option<&'static WorkQueue<TextureJob>> {
 
 /// Has `hosted`'s host texture made ahead of the drain that records its
 /// upload (`Host::mips_send`), on the creation pool.
-fn made_ahead(hosted: &Arc<Hosted>) {
+fn made_ahead(hosted: &Arc<Hosted>, preview: Option<(u64, &Arc<Shape>)>) {
     if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
         return;
     }
-    let given = texture_maker().map_or(Given::Stopped, |maker| maker.give(TextureJob::Early(hosted.clone())));
+    let preview = preview.filter(|_| crate::texevents::view_age()).map(|(h, s)| (h, s.clone()));
+    let given = texture_maker().map_or(Given::Stopped, |maker| maker.give(TextureJob::Early(hosted.clone(), preview)));
     if given != Given::Queued {
         add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
         hosted.not_given_early();
     }
 }
 
-fn make_early(hosted: Arc<Hosted>) {
+fn make_early(hosted: Arc<Hosted>, preview: Option<(u64, Arc<Shape>)>) {
     use crate::texevents::MadeEarly;
     if Arc::strong_count(&hosted) <= 1 {
         add(EARLY_UNHELD, 1);
@@ -1539,6 +1604,11 @@ fn make_early(hosted: Arc<Hosted>) {
         1,
     );
     hosted.early_dealt_with();
+    if made != MadeEarly::NotMade
+        && let Some((handle, shape)) = preview
+    {
+        preview_handle_views(handle, &shape, &hosted);
+    }
 }
 
 const EARLY_MOST: u64 = 512;
@@ -2125,6 +2195,7 @@ struct Allocation {
     handle: u64,
     id: u64,
     hosted: Arc<Hosted>,
+    shape: Option<Arc<Shape>>,
     drop_only: bool,
 }
 
@@ -2152,7 +2223,11 @@ fn confirm_allocations(mut pending: Option<Allocation>) {
         // Workers catch panics and continue. Release this reservation even
         // if creation panics, or all subsequent changes would remain queued.
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = job.hosted.texture(crate::texevents::Maker::Thread);
+            if job.hosted.texture(crate::texevents::Maker::Thread).is_some()
+                && let Some(ref shape) = job.shape
+            {
+                preview_handle_views(job.handle, shape, &job.hosted);
+            }
         })).is_err();
         pending = with_mips(|m| {
             let r = record_in(&mut m.slots, job.handle).ok()?;
@@ -2234,7 +2309,7 @@ fn advance_until(
             // Keep reads_pending true and this FIFO head exclusively ours
             // while the lock is released. Later changes cannot pass it.
             c.open = 1;
-            return Some(Allocation { handle, id: c.id, hosted: hosted.clone(), drop_only });
+            return Some(Allocation { handle, id: c.id, hosted: hosted.clone(), shape: c.shape.clone(), drop_only });
         }
         let Some(c) = r.changes.pop_front() else { break };
         complete(store, handle, r, c, &mut show);
@@ -2385,7 +2460,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops);
+    queued.extend(ops.into_iter().map(|op| (op, 0)));
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -3083,7 +3158,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let shape = crate::texevents::handle_shape(&key, 0);
     let hosted = shape.as_deref().and_then(Hosted::for_loaded);
     if let Some(ref h) = hosted {
-        made_ahead(h);
+        made_ahead(h, None);
     }
     let texture = l.texture;
     let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
@@ -3163,7 +3238,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 // The entry and the inline detile's ops publish together.
                 let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
                 crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
-                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]));
+                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]).map(|op| (op, 0)));
             }
         }
         handle
@@ -3288,7 +3363,7 @@ fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes
         });
     }
     let readback = if let Some(Op::Upload { buffer, copies, .. }) = &d.upload {
-        made_ahead(hosted);
+        made_ahead(hosted, None);
         let upload = Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() };
         Readback::from_upload(upload, copies, hosted.desc())
     } else {

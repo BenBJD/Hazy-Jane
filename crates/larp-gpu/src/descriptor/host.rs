@@ -4828,11 +4828,86 @@ fn make_event_found(
 /// Pre-creates the host SRV for `hosted` and `words` in a non-shader-visible
 /// scratch heap so vkd3d-proton caches the view ahead of any title slot write
 /// (`crate::texevents::view_age`, larpcity/larp#5655).
+///
+/// Uses a 64-slot non-shader-visible heap with a lock-free `AtomicU64` slot
+/// mask so `larp-mips-textures`, `larp-textures`, `larp-mip-compaction`,
+/// `larp-tex-flips`, and title threads never serialize on a global mutex.
 pub(crate) fn preview(hosted: &crate::texevents::Hosted, words: &[u32; 10], by: crate::texevents::Maker) {
-    struct Scratch(ID3D12DescriptorHeap);
-    // SAFETY: D3D12 heaps are free-threaded; the slot is written under the lock.
-    unsafe impl Send for Scratch {}
-    static SCRATCH: std::sync::Mutex<Option<Scratch>> = std::sync::Mutex::new(None);
+    struct PreviewHeap {
+        _heap: ID3D12DescriptorHeap,
+        base: usize,
+        step: usize,
+        in_use: std::sync::atomic::AtomicU64,
+        fallback: std::sync::Mutex<()>,
+    }
+    // SAFETY: D3D12 non-shader-visible descriptor heaps are free-threaded across
+    // distinct slots; each caller exclusively owns its claimed slot bit.
+    unsafe impl Send for PreviewHeap {}
+    unsafe impl Sync for PreviewHeap {}
+    impl PreviewHeap {
+        const SLOTS: u32 = 64;
+        fn init(host: &crate::host::Host) -> Option<Self> {
+            // SAFETY: plain non-shader-visible CPU descriptor heap.
+            let heap: ID3D12DescriptorHeap = unsafe {
+                host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: Self::SLOTS,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+            }
+            .ok()?;
+            // SAFETY: live descriptor heap and device.
+            let base = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+            let step = unsafe {
+                host.device
+                    .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+            } as usize;
+            Some(Self {
+                _heap: heap,
+                base,
+                step,
+                in_use: std::sync::atomic::AtomicU64::new(0),
+                fallback: std::sync::Mutex::new(()),
+            })
+        }
+
+        fn acquire(&self) -> Option<u32> {
+            use std::sync::atomic::Ordering::{Acquire, Relaxed};
+            let mut cur = self.in_use.load(Relaxed);
+            loop {
+                let free = !cur;
+                if free == 0 {
+                    return None;
+                }
+                let slot = free.trailing_zeros();
+                let bit = 1u64 << slot;
+                match self.in_use.compare_exchange_weak(cur, cur | bit, Acquire, Relaxed) {
+                    Ok(_) => return Some(slot),
+                    Err(next) => cur = next,
+                }
+            }
+        }
+
+        fn release(&self, slot: u32) {
+            self.in_use.fetch_and(!(1u64 << slot), std::sync::atomic::Ordering::Release);
+        }
+
+        fn at(&self, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+            D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.base + slot as usize * self.step }
+        }
+    }
+    struct SlotGuard<'a> {
+        heap: &'a PreviewHeap,
+        slot: u32,
+    }
+    impl Drop for SlotGuard<'_> {
+        fn drop(&mut self) {
+            self.heap.release(self.slot);
+        }
+    }
+
+    static PREVIEW_HEAP: std::sync::OnceLock<Option<PreviewHeap>> = std::sync::OnceLock::new();
     use crate::texevents::ViewNote;
     if matches!(hosted.view_note(words), Some(ViewNote::Made(_))) {
         return;
@@ -4849,27 +4924,31 @@ pub(crate) fn preview(hosted: &crate::texevents::Hosted, words: &[u32; 10], by: 
         hosted.view_noted(words, ViewNote::NoView);
         return;
     }
-    let mut scratch = SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(heap) = PREVIEW_HEAP.get_or_init(|| PreviewHeap::init(host)).as_ref() else {
+        return;
+    };
     if matches!(hosted.view_note(words), Some(ViewNote::Made(_))) {
         return;
     }
-    if scratch.is_none() {
-        // SAFETY: a plain heap of one view, not shader visible.
-        let heap: windows::core::Result<ID3D12DescriptorHeap> = unsafe {
-            host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 1,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-                NodeMask: 0,
-            })
+    if let Some(slot) = heap.acquire() {
+        let _guard = SlotGuard { heap, slot };
+        // SAFETY: a live texture and an exclusively claimed slot in our non-shader-visible heap.
+        unsafe {
+            host.device.CreateShaderResourceView(texture, Some(&desc), heap.at(slot));
+        }
+    } else {
+        let _lock = heap.fallback.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = loop {
+            if let Some(slot) = heap.acquire() {
+                break slot;
+            }
+            std::thread::yield_now();
         };
-        let Ok(heap) = heap else { return };
-        *scratch = Some(Scratch(heap));
-    }
-    let Some(Scratch(heap)) = scratch.as_ref() else { return };
-    // SAFETY: a live texture and the scratch heap's one slot, under its lock.
-    unsafe {
-        host.device.CreateShaderResourceView(texture, Some(&desc), heap.GetCPUDescriptorHandleForHeapStart());
+        let _guard = SlotGuard { heap, slot };
+        // SAFETY: a live texture and an exclusively claimed slot in our non-shader-visible heap.
+        unsafe {
+            host.device.CreateShaderResourceView(texture, Some(&desc), heap.at(slot));
+        }
     }
     hosted.view_noted(words, ViewNote::Made(crate::host::started()));
     PREVIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
