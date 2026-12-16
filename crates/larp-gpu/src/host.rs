@@ -443,13 +443,15 @@ mod copy_stream;
 /// One copy-list recording per preparation phase. Each drain resolves its
 /// own overlaps. Heap, pieces and owned buffers have disjoint destinations,
 /// so no decay boundary is needed between those drains in the same phase.
-struct CopyBatch<L = Small> {
+#[cfg(test)]
+struct CopyBatchTest<L = Small> {
     open: Option<L>,
     counts: [u64; 2 * COPY_CLASSES],
     needs_tiles_wait: bool,
 }
 
-impl<L> CopyBatch<L> {
+#[cfg(test)]
+impl<L> CopyBatchTest<L> {
     fn new() -> Self {
         Self { open: None, counts: [0; 2 * COPY_CLASSES], needs_tiles_wait: false }
     }
@@ -484,7 +486,8 @@ impl<L> CopyBatch<L> {
     }
 }
 
-impl CopyBatch {
+#[cfg(test)]
+impl CopyBatchTest {
     fn record<R: std::borrow::Borrow<ID3D12Resource>>(&mut self, host: &Host, copies: &[CopyUp<R>], behind_tiles: bool) {
         let _zone = larp_tracy::zone!("copy_send");
         self.record_with(
@@ -588,13 +591,13 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
 
 #[cfg(test)]
 mod copy_span_tests {
-    use super::{CopyBatch, CopyClass, copy_spans, copy_stream};
+    use super::{CopyBatchTest, CopyClass, copy_spans, copy_stream};
 
     #[test]
     fn copy_batch_opens_once_per_nonempty_phase_and_unions_tile_waits() {
-        let mut batch = CopyBatch::new();
+        let mut batch = CopyBatchTest::new();
         let opens = std::cell::Cell::new(0);
-        let record = |batch: &mut CopyBatch<Vec<(usize, u64, u64, u64)>>, class: CopyClass, tiled, spans: &[(u64, u64)]| {
+        let record = |batch: &mut CopyBatchTest<Vec<(usize, u64, u64, u64)>>, class: CopyClass, tiled, spans: &[(u64, u64)]| {
             batch.record_with(
                 spans.len(),
                 |i| copy_stream::Upload {
