@@ -105,16 +105,20 @@ fn narrow_search() -> bool {
 }
 
 /// Seconds to keep an emptied texture pool heap mapped before releasing its last
-/// allocation (`LARP_TEX_HEAP_KEEP_SECS`, `0..=255`). Defaults to 30 s under Wine
-/// (vkd3d-proton unmaps freed heaps immediately, turning stale title texture
-/// descriptors into NVIDIA `Xid 13` MMU faults) and 0 on native Windows.
+/// allocation (`LARP_TEX_HEAP_KEEP_SECS`, `0..=255`). Defaults to 30 s for
+/// NVIDIA under Wine, where stale title texture descriptors can cause `Xid 13`
+/// MMU faults, and 0 elsewhere.
 fn keep_empty_secs() -> u32 {
     if let Ok(raw) = std::env::var("LARP_TEX_HEAP_KEEP_SECS")
         && let Ok(secs) = raw.trim().parse::<u32>()
     {
         return secs.min(255);
     }
-    if crate::host::on_wine() { 30 } else { 0 }
+    default_keep_empty_secs(crate::host::on_wine(), larp_shader::emit::host_nvidia())
+}
+
+fn default_keep_empty_secs(wine: bool, nvidia: bool) -> u32 {
+    if wine && nvidia { 30 } else { 0 }
 }
 
 fn allocator_flags(keep_secs: u32) -> u32 {
@@ -623,6 +627,14 @@ mod tests {
         assert!(!super::compaction_wanted(10 * B, 0, 0, true));
     }
 
+    #[test]
+    fn empty_heap_retention_is_limited_to_nvidia_under_wine() {
+        assert_eq!(default_keep_empty_secs(true, true), 30);
+        assert_eq!(default_keep_empty_secs(true, false), 0);
+        assert_eq!(default_keep_empty_secs(false, true), 0);
+        assert_eq!(default_keep_empty_secs(false, false), 0);
+    }
+
     unsafe extern "C" {
         fn larp_d3d12ma_fail_growths(count: i32);
     }
@@ -653,7 +665,7 @@ mod tests {
             }
             let device = device.expect("device");
             let mut heaps = std::ptr::null_mut();
-            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps).ok().expect("allocator");
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(0), &mut heaps).ok().expect("allocator");
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                 Width: 64,
